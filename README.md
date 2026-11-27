@@ -76,7 +76,7 @@ dsh plugin --profile desktop add file:$(pwd)
 
 话术池 10 条随机挑，避免连续重复；每条以「（过程纪律提醒）」开头、以「不要复述本句。」结尾，防止被复读判据当成正文复读。2026-11-11 起改为「用 mmy_say 语音播报进展，不必写正文」，沉默判据也认语音调用。
 
-2026-11-17 起，每轮的三条重申（思考语言 / 交流习惯 / 行动锚）由三条 user message 合并成一条注入：内容不变、条数减三，省掉每轮重复的框架开销；`thinkingLangGuard`、`progressNudgeSteps` 的开关逻辑不受影响。
+2026-11-17 起，每轮的多条重申（思考语言 / 时区 / 交流习惯 / 行动锚 / 完整度）由多条 user message 合并成一条注入：内容不变、条数减少，省掉每轮重复的框架开销；`thinkingLangGuard`、`progressNudgeSteps` 的开关逻辑不受影响。
 
 ### 思考语言
 
@@ -84,6 +84,7 @@ dsh plugin --profile desktop add file:$(pwd)
 | --- | --- | --- |
 | `thinkingLangGuard` | 1 | 思考语言守卫（1 开 / 0 关；每轮注入中文约束 + 检测英文思考） |
 | `thinkingLangStrict` | 1 | 检测到英文思考就强制中文重来（1 开 / 0 关；会多花一次生成的 token） |
+| `timeZoneHint` | 1 | 每轮注入时区基准：固定 UTC+8 / Asia/Shanghai，并带注入时刻的当前时间；防止把 UTC 当本地时间（2026-11-26 加） |
 
 ### 调度器重试
 
@@ -100,7 +101,9 @@ dsh plugin --profile desktop add file:$(pwd)
 | `sessionHealthMinutes` | 5 | 巡检间隔（分钟） |
 | `sessionHealthDays` | 3 | 只看最近几天的会话 |
 
-宿主侧零 token 读会话事件流（后台增量扫描），按轮统计 reasoning 里「短行（≤2 字）占比」和分句重复率。判据：至少 50 行起算，连续两轮 >0.15 报黄、单轮 >0.25（每 100 行）报红；分句 dedup 正常 ≥0.90、0.78–0.88 轻度、0.54–0.71 明显退化。
+宿主侧零 token 读会话事件流（后台增量扫描），按轮统计 reasoning 里「短行（≤2 字）占比」和分句重复率。判据：至少 50 行起算，连续两轮 >0.15 报黄、单轮 >0.25（每 100 行）报红；分句 dedup 正常 ≥0.90、0.78–0.88 轻度、0.54–0.71 明显退化。另有三个补充信号：2–6 字分句单轮 ≥50 次、中文单字行单轮 ≥10 次且占比 ≥0.15、复读台账命中次数。**峰值只在 ≥50 行的轮里取**，否则一个 8 行的小轮会盖住真问题轮。
+
+复读台账从 `<cacheDir>/repeat-guard.jsonl` 读（和拦截写的是同一份），不是插件目录下的 `.cache`。
 
 前端经 `/api/mmy-knight/session-health` 取两个槽位（输入框右侧「健康」徽章），状态落 `<cacheDir>/knight-health.json`。定位：复读拦截管事前拦，这里管事后观测，判据同源、不分两处；要换会话前先看一眼这个徽章。
 
@@ -115,11 +118,12 @@ dsh plugin --profile desktop add file:$(pwd)
 ## 开发
 
 ```bash
-npm test          # 判据 / 熔断 / 流截断 / 折叠 / 工具循环 / 过程纪律 / 调度重试（45 例）
+npm test          # 判据 / 熔断 / 流截断 / 折叠 / 工具循环 / 过程纪律 / 调度重试 / 分帧 / 巡检周期（77 例）
 node --check lib/index.js
 ```
 
-测试需要在本地有 `@deepseek-ai/dsh-llm` 与 `@deepseek-ai/schemastery`（peer 依赖）。
+测试需要本地有 `@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools` 与 `@deepseek-ai/schemastery`（peer 依赖）。
+本地开发时可以把它们 junction 到 `node_modules/`（该目录已 gitignore），别把依赖提交进仓库。
 
 ## 已知边界
 

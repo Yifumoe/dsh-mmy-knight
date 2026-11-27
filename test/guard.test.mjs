@@ -517,7 +517,9 @@ test('repeatGuardStats：冷却放行不计入熔断截断（2026-11-11 口径�
     ].join('\n') + '\n',
   );
   const out = repeatGuardStats({ cacheDir: dir }, { days: 1 });
-  assert.ok(out.includes('熔断截断 1 次'), out);
-  assert.ok(out.includes('冷却放行 2 次'), out);
+  // 2026-11-27：11-11 改口径后输出不再带「次」（正文是「熔断截断 1｜冷却放行 2」），
+  // 断言跟着口径走，别把格式变化当成代码退步。
+  assert.ok(out.includes('熔断截断 1'), out);
+  assert.ok(out.includes('冷却放行 2'), out);
   rmSync(dir, { recursive: true, force: true });
 });
