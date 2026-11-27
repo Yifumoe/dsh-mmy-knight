@@ -6,6 +6,8 @@ import path from 'node:path';
 
 import {
   GUARD_LOG_NAME,
+  GUARD_VOLUME_MAX_BYTES,
+  GUARD_VOLUME_TAIL_BYTES,
   readGuardRows,
   repeatGuardStats,
 } from '../lib/repeat.js';
@@ -166,6 +168,62 @@ test('readGuardRows：单卷超阈值时只读尾部，并显式标注截尾（�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// 2026-11-28 0.4.0（五路审计）：三条以前没有覆盖的行为，逐条锁住。
+
+test('readGuardRows：days=0 / 负数 当「不看时间」，不再被静默抬成 1 天', () => {
+  const dir = tmp();
+  try {
+    // 一条今天、一条五天前：把 days=0 抬成 1 天的话，五天前那条会被滤掉。
+    writeRows(dir, VOL, [
+      { at: ago(5 * DAY), id: 'old' },
+      { at: ago(HOUR), id: 'new' },
+    ]);
+    for (const d of [0, -1]) {
+      const out = readGuardRows(dir, { days: d });
+      assert.equal(out.length, 2, 'days=' + d + ' 应当不过滤时间窗，实际 ' + out.length);
+      assert.equal(out.since, null, 'days=' + d + ' 的 since 必须是 null');
+    }
+    // 正数仍然正常开窗，别把「不过滤」修成「永远不过滤」。
+    const one = readGuardRows(dir, { days: 1 });
+    assert.equal(one.length, 1);
+    assert.equal(one[0].id, 'new');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readGuardRows：截尾时第一行是完整记录就保留，只有残行才丢', () => {
+  const dir = tmp();
+  try {
+    const rows = [];
+    for (let i = 0; i < 200; i += 1) rows.push({ at: new Date(Date.now() - (200 - i) * 1000).toISOString(), id: 'r' + i });
+    writeRows(dir, VOL, rows);
+    const file = path.join(dir, VOL);
+    const size = fs.statSync(file).size;
+    // 手工把偏移量挪到某一行行首，模拟「截尾正好切在换行后」。
+    const buf = fs.readFileSync(file);
+    const target = buf.indexOf('\n', Math.floor(size / 2)) + 1;
+    const tailLen = size - target;
+    const out = readGuardRows(dir, { maxBytes: 1024, tailBytes: tailLen });
+    assert.equal(out.truncated, true);
+    // 切在行首 → 第一行是完整记录，必须保留；旧实现无条件丢第一行，会白丢一条。
+    const expectedFirst = JSON.parse(buf.slice(target, buf.indexOf('\n', target)).toString('utf8'));
+    assert.equal(out[0].id, expectedFirst.id, '切在行首时第一条完整记录不该被丢');
+    assert.equal(out[out.length - 1].id, 'r199');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('读侧单卷上限必须与写侧轮转阈值对齐（差 4 倍的坑不许回来）', () => {
+  // 写侧 logHit 在活跃卷超过 2 MiB 时 rename 成 .1（见 lib/repeat.js 的 logHit）。
+  // 读侧上限若比它大，截尾分支在生产上永远走不到、README 也会写错——审计就是这么发现的。
+  const ROTATE = 2 * 1024 * 1024;
+  assert.equal(GUARD_VOLUME_MAX_BYTES, ROTATE, '读侧上限应与写侧轮转阈值相同');
+  assert.ok(GUARD_VOLUME_TAIL_BYTES < GUARD_VOLUME_MAX_BYTES, '尾部读取量必须小于上限');
+  assert.ok(GUARD_VOLUME_TAIL_BYTES > 0);
 });
 
 test('readGuardRows：缺 at 的记录不混进时间窗计数，只用 undatedCount 报条数', () => {
