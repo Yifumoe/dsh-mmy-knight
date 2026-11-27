@@ -491,3 +491,57 @@ test('0.3.1：正常巡检周期内反复 GET 不额外触发 scan（阈值不�
   assert.equal(engine.state.scans, 1);
   assert.equal(handler.stats.coalesced, 2, '另外两次被合并');
 });
+
+/**
+ * 2026-11-28 0.3.2：过期判定的**精确边界**（Codex 建议）。
+ *
+ * 前面的用例都用「相对多久之前」造快照，只能证明「明显没超」和「明显超了」；
+ * 这一组把 now 注入成固定时刻，直接卡在阈值前后各 1 毫秒——
+ * 边界差一毫秒就会让页面在定时器到达之前抢跑，正是 Codex 上一轮抓住的那个 bug 的形态。
+ */
+test('0.3.2：过期判定卡在阈值前后各 1 毫秒（固定时钟）', async () => {
+  const NOW = 1_800_000_000_000; // 定死，别用 Date.now()——否则边界会被真实时间的流逝污染
+  const intervalMs = healthIntervalMs({});
+  const staleMs = healthStaleMs({}, intervalMs);
+  assert.equal(staleMs, intervalMs + 60_000, '阈值 = 周期 + 60 秒余量');
+
+  const run = async (ageMs) => {
+    const dq = deferredQueue();
+    const engine = fakeEngine({ ...snapshot(0), at: NOW - ageMs });
+    const handler = createHealthRequestHandler({
+      engine,
+      defer: dq.defer,
+      enabled: () => true,
+      now: () => NOW,
+      staleMs: () => staleMs,
+      fallbackEnabled: () => false,
+    });
+    const res = fakeRes();
+    await handler({ method: 'GET', url: '/api/mmy-knight/session-health' }, res);
+    return { stale: res.body.stale, queued: dq.q.length, scans: engine.state.scans };
+  };
+
+  // 阈值 - 1ms：还差一毫秒才过期，必须判新鲜、不排刷新。
+  const justInside = await run(staleMs - 1);
+  assert.equal(justInside.stale, false, '阈值前一毫秒：仍算新鲜');
+  assert.equal(justInside.queued, 0, '阈值前一毫秒：不排后台刷新');
+  assert.equal(justInside.scans, 0);
+
+  // 阈值 + 1ms：刚过期，必须判过期并排一次后台刷新（兜底关闭时不同步扫）。
+  const justOutside = await run(staleMs + 1);
+  assert.equal(justOutside.stale, true, '阈值后一毫秒：算过期');
+  assert.equal(justOutside.queued, 1, '过期后排一次后台刷新');
+  assert.equal(justOutside.scans, 0, '兜底关闭时不在请求内同步扫');
+});
+
+test('0.3.2：边界必须晚于定时器（阈值 > 周期，不可能抢跑）', () => {
+  // 这条是防回归：一旦有人把余量去掉或改成小于周期的系数，这里立刻红。
+  for (const minutes of [1, 3, 5, 10, 30, 60]) {
+    const cfg = { sessionHealthMinutes: minutes };
+    const intervalMs = healthIntervalMs(cfg);
+    const staleMs = healthStaleMs(cfg, intervalMs);
+    assert.ok(staleMs > intervalMs, minutes + ' 分钟周期：阈值必须严格大于周期');
+    assert.equal(staleMs - intervalMs, 60_000, minutes + ' 分钟周期：余量应恒为 60 秒');
+  }
+});
+
