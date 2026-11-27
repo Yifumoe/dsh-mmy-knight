@@ -161,7 +161,8 @@ test('0.2.9 台账口径：面板 readGuardHits 与统计工具 repeatGuardStats
   const out = repeatGuardStats({ cacheDir: cfg.cacheDir }, { days: 1 });
 
   // 面板字段 ←→ 分类器档位，逐项对齐。
-  assert.equal(panel.truncated, tally.counts.truncated, '截断');
+  assert.equal(panel.truncated, tally.counts.truncated, '普通拦截截断');
+  assert.equal(panel.fusedTruncated, tally.counts.fusedTruncated, '熔断截断');
   assert.equal(panel.passed, tally.counts.passed, '放行');
   assert.equal(panel.unknownFuse, tally.counts.unknownFuse, '历史未知');
   assert.equal(panel.cooldownPass, tally.counts.cooldownPass, '冷却放行');
@@ -173,10 +174,10 @@ test('0.2.9 台账口径：面板 readGuardHits 与统计工具 repeatGuardStats
   assert.equal(panel.total, rows.length, '总数');
 
   // 统计工具的字符串必须报出同样的数字——这条是「两套口径」唯一的锁。
-  // 3 条：新行 streamOutcome=truncated 1 + 旧行 covertwice… 准确说是
-  // ①streamOutcome:'truncated' ②recover:'cooldown-cap'（放行预算用尽，真截断）③where:'reasoning' 的 fused 终处理。
+  // 熔断截断 3 条：①streamOutcome:'truncated' 且 fused:true ②recover:'cooldown-cap'（放行预算用尽）
+  // ③where:'reasoning' 的 fused 终处理。普通拦截截断（fused:false）这里是 0。
   assert.ok(out.includes('熔断截断 3'), out);
-  assert.ok(out.includes('熔断放行 1'), out);
+  assert.ok(out.includes('流式放行 1'), out);
   assert.ok(out.includes('历史熔断·结果未知 2'), out); // 正文 recovery + 缺 where
   assert.ok(out.includes('冷却放行 2'), out);
   assert.ok(out.includes('工具提醒被抑制 1'), out);
@@ -196,7 +197,7 @@ test('0.2.9 台账口径：tool:fused 不再混进「熔断截断」（Codex 复
   );
   const out = repeatGuardStats({ cacheDir: dir }, { days: 1 });
   assert.ok(out.includes('工具提醒被抑制 1'), out);
-  assert.ok(!out.includes('熔断截断'), '只有工具事件时不该出现流式熔断那一档：' + out);
+  assert.ok(!out.includes('流式截断') && !out.includes('熔断截断'), '只有工具事件时不该出现截断那一档：' + out);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -211,9 +212,10 @@ test('0.2.9 分类器：正文 recovery 旧行归「历史未知」，不冒充�
   assert.equal(classifyRepeatRow({ fused: true, recover: 'handoff', where: 'text' }), 'unknownFuse');
   assert.equal(classifyRepeatRow({ fused: true }), 'unknownFuse', '缺 where 的旧行不能凭缺省判成截断');
   // 能确认的两档仍然明确。
-  assert.equal(classifyRepeatRow({ fused: true, recover: 'cooldown-cap', where: 'text' }), 'truncated');
+  // 熔断期的截断单列一档（fusedTruncated），不与普通拦截的截断混算。
+  assert.equal(classifyRepeatRow({ fused: true, recover: 'cooldown-cap', where: 'text' }), 'fusedTruncated');
   assert.equal(classifyRepeatRow({ fused: true, recover: 'cooldown-pass' }), 'cooldownPass');
-  assert.equal(classifyRepeatRow({ fused: true, reason: 'fuse', where: 'reasoning' }), 'truncated');
+  assert.equal(classifyRepeatRow({ fused: true, reason: 'fuse', where: 'reasoning' }), 'fusedTruncated');
   // 新行优先采信 streamOutcome，不再看 fused/recover。
   assert.equal(classifyRepeatRow({ fused: true, recover: 'recovery', where: 'text', streamOutcome: 'passed' }), 'passed');
   assert.equal(classifyRepeatRow({ fused: true }, /* 无 streamOutcome */), 'unknownFuse');
@@ -248,5 +250,42 @@ test('0.2.9 分类器：冷却放行跨版本走同一档（新行带 streamOutc
   const tally = tallyRepeatRows([oldRow, newRow]);
   assert.equal(tally.counts.cooldownPass, 2);
   assert.equal(tally.counts.passed, 0, '冷却放行不该同时算进熔断放行');
+});
+
+test('0.2.9 分类器：0.2.5–0.2.8 思考段普通拦截（fused:false + used，无 where）算截断', () => {
+  // 真台账原始形状（2026-11-07 起，跨 0.2.5–0.2.8 一致）：
+  //   {"kind":"sent","fused":false,"used":0,"count":3,"evidence":"..."}
+  // 旧分类器只认 where==='text'/'reasoning'，这类会全归「历史熔断·结果未知」。
+  for (const used of [0, 1, 2]) {
+    assert.equal(
+      classifyRepeatRow({ kind: 'sent', fused: false, used, count: 3 }),
+      'truncated',
+      'used=' + used + ' 是 block 分支返回的剩余配额，属于可确认的普通截断',
+    );
+  }
+  // 缺 used 缺 where 的仍不能被硬判。
+  assert.equal(classifyRepeatRow({ kind: 'sent', fused: false, count: 3 }), 'unknown');
+  // 去重放行仍优先（它有 outcome，不该被 used 抢走）。
+  assert.equal(classifyRepeatRow({ fused: false, used: 0, outcome: 'dedup-pass', where: 'reasoning' }), 'dedupPass');
+});
+
+test('0.2.9 输出文案：普通截断不能叫「熔断截断」（fused 为假时也不该冒充熔断）', () => {
+  const dir = tempDir();
+  try {
+    const file = join(dir, 'repeat-guard.jsonl');
+    const rows = [
+      { at: new Date().toISOString(), sessionId: 's1', kind: 'sent', fused: false, used: 0, where: 'text', count: 3 },
+    ];
+    writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    const out = repeatGuardStats({ cacheDir: dir }, { days: 1 });
+    assert.ok(out.includes('普通拦截截断 1'), out);
+    assert.ok(!out.includes('熔断截断'), '普通拦截（fused:false）不该被叫成熔断截断：' + out);
+    // 面板与统计工具同口径。
+    const m = readGuardHits(dir, { days: 1 });
+    assert.equal(m.get('s1')?.truncated, 1);
+    assert.equal(m.get('s1')?.fusedTruncated, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

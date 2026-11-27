@@ -107,9 +107,11 @@ dsh plugin --profile desktop add file:$(pwd)
 
 台账分类只有一份实现：`lib/repeat.js` 的 `classifyRepeatRow()` / `tallyRepeatRows()`，健康面板（`readGuardHits`）与 `knight_repeat_stats` 共用。2026-11-27 之前两边各写一套 if，同一条 `tool:'fused'` 记录面板报「工具提醒被抑制」、统计工具报「熔断截断」，数字对不上。
 
-档位共十种：`fold`（折叠）｜`suppressed`（限流暂存）｜`toolHit`（工具循环提醒）｜`toolSuppressed`（工具提醒被抑制）｜`dedupPass`（去重放行）｜`cooldownPass`（冷却放行）｜`truncated`（确认截断）｜`passed`（确认放行）｜`unknownFuse`（历史熔断·结果未知）｜`unknown`。
+档位共十一种：`fold`（折叠）｜`suppressed`（限流暂存）｜`toolHit`（工具循环提醒）｜`toolSuppressed`（工具提醒被抑制）｜`dedupPass`（去重放行）｜`cooldownPass`（冷却放行）｜`truncated`（普通拦截截断，fused:false，**算命中**）｜`fusedTruncated`（熔断截断，fused:true，**不算命中**）｜`passed`（流式放行）｜`unknownFuse`（历史熔断·结果未知）｜`unknown`。
 
-**判定顺序**：折叠 / 限流暂存 / 工具事件 / 去重 → `streamOutcome`（0.2.9 起新行显式记录 `'truncated'` 或 `'passed'`）→ 旧行推断。旧行只认能确认的字段：`cooldown-pass`/`cooldown` 计冷却放行、`cooldown-cap` 计截断；**正文终处理那条（`where:'text'` 的 `recovery`/`handoff`/`exhausted`）在 0.2.8 其实没有截断却写了 `fused:true`，且台账跨版本无版本号，一律归「历史熔断·结果未知」，不冒充截断**。缺 `where` 的旧行同理——缺省是最不可信的信号，不能凭它判成思考段截断。
+**为什么两种截断要分开**：混成一档时，普通拦截（命中后按阈值截断）会被从「命中」里扣掉，真台账实测命中数从 140 掉到 0，而它本来是命中过的。`fused:true` 的熔断截断才是「没命中却截了」，两者对外的含义完全不同。
+
+**判定顺序**：折叠 / 限流暂存 / 工具事件 / 去重 → `recover` 终态 → `streamOutcome`（0.2.9 起新行显式记录 `'truncated'` 或 `'passed'`，仅 fused:false 归普通截断）→ 旧行推断。旧行只认能确认的字段：`cooldown-pass`/`cooldown` 计冷却放行、`cooldown-cap` 计熔断截断；**`fused:false` 加有限的非负 `used` 就是旧普通拦截的证据**（0.2.5–0.2.8 思考段只写 `{kind, fused:false, used}`，不带 `where`，真台账有 133 条这种形状）；**正文终处理那条（`where:'text'` 的 `recovery`/`handoff`/`exhausted`）在 0.2.8 其实没有截断却写了 `fused:true`，且台账跨版本无版本号，一律归「历史熔断·结果未知」，不冒充截断**。缺 `where` 的旧行同理——缺省是最不可信的信号，不能凭它判成思考段截断。
 
 前端经 `/api/mmy-knight/session-health` 取两个槽位（输入框右侧「健康」徽章），状态落 `<cacheDir>/knight-health.json`。定位：复读拦截管事前拦，这里管事后观测，判据同源、不分两处；要换会话前先看一眼这个徽章。
 

@@ -521,8 +521,8 @@ test('repeatGuardStats：冷却放行不计入熔断截断（2026-11-11 口径�
     ].join('\n') + '\n',
   );
   const out = repeatGuardStats({ cacheDir: dir }, { days: 1 });
-  // 2026-11-27：11-11 改口径后输出不再带「次」（正文是「熔断截断 1｜冷却放行 2」），
-  // 断言跟着口径走，别把格式变化当成代码退步。
+  // 2026-11-27：11-11 改口径后输出不再带「次」，断言跟着口径走，别把格式变化当代码退步。
+  // 同日二次复审又把截断拆成两档：这条是 fused:true 的熔断截断，归「熔断截断」。
   assert.ok(out.includes('熔断截断 1'), out);
   assert.ok(out.includes('冷却放行 2'), out);
   assert.ok(out.includes('历史熔断·结果未知 1'), out);
