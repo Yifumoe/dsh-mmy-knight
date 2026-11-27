@@ -16,7 +16,8 @@ test('apply 会挂上三个钩子并启动重试心跳', () => {
     root: { get: () => undefined },
     tools: { register: () => {} },
   };
-  apply(ctx, { scheduleRetryIntervalSec: 5 });
+  // sessionHealthEnabled: 0 —— 装配走的是真引擎，开着就会真去扫全盘（25 秒），测试只验钩子。
+  apply(ctx, { scheduleRetryIntervalSec: 5, sessionHealthEnabled: 0 });
   assert.ok(hooked.includes('llm/stream'), '应挂 llm/stream');
   assert.ok(hooked.includes('agent/turn-stopping'), '应挂 agent/turn-stopping');
   assert.ok(hooked.includes('agent/pre-step'), '应挂 agent/pre-step');
@@ -30,7 +31,7 @@ test('scheduleRetryEnabled=0 时不装重试心跳', () => {
     root: { get: () => undefined },
     tools: { register: () => {} },
   };
-  apply(ctx, { scheduleRetryEnabled: 0 });
+  apply(ctx, { scheduleRetryEnabled: 0, sessionHealthEnabled: 0 });
   assert.equal(effects.filter((d) => d.includes('retry timer')).length, 0);
 });
 
@@ -42,7 +43,7 @@ test('默认装重试心跳', () => {
     root: { get: () => undefined },
     tools: { register: () => {} },
   };
-  apply(ctx, { scheduleRetryIntervalSec: 5 });
+  apply(ctx, { scheduleRetryIntervalSec: 5, sessionHealthEnabled: 0 });
   assert.equal(effects.filter((d) => d.includes('retry timer')).length, 1);
 });
 
