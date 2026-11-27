@@ -397,22 +397,21 @@ test('readGuardHits：目录不存在 / 台账是坏行也不抛', () => {
   }
 });
 
-test('0.3.1：过期阈值跟随巡检周期，不再固定 60 秒', () => {
-  // 默认巡检 5 分钟 → 阈值取周期 0.8 倍减 15 秒 = 225 秒；页面开着轮询不会再每分钟判过期。
+test('0.3.1：过期阈值 = 一个巡检周期 + 迟到余量（必须 ≥ 周期）', () => {
+  // Codex 复核：第一版取周期的 0.8 倍（225 秒），页面在第 240 秒就判过期、抢在 300 秒定时器前面
+  // 触发后台 scan。阈值必须 ≥ 周期，否则「过期」不是「定时器没来」而是「还没到点」。
   assert.equal(healthIntervalMs({}), 5 * 60_000);
-  assert.equal(healthStaleMs({}), 225_000);
-  assert.equal(healthStaleMs({ sessionHealthMinutes: 10 }), 465_000, '10 分钟周期 → 465 秒');
-  // 下限 45 秒：周期一分钟只算出 33 秒，必须夹回 45 秒，否则轮询一次就判过期。
-  assert.equal(healthStaleMs({ sessionHealthMinutes: 1 }), 45_000);
-  // 上限是周期本身，且优先级高于下限：周期 30 秒时下限 45 秒没有意义（阈值比周期还长），
-  // 结果必须夹回周期 30 秒，否则「过期」判定永远等不到定时器下一轮。
-  assert.equal(healthStaleMs({}, 30_000), 30_000, '上限（周期）压过下限');
-  assert.equal(healthStaleMs({}, 60_000), 45_000, '周期 60 秒 → 45 秒');
+  assert.equal(healthStaleMs({}), 360_000, '5 分钟周期 → 360 秒（周期 + 60 秒余量）');
+  assert.equal(healthStaleMs({ sessionHealthMinutes: 10 }), 660_000, '10 分钟周期 → 660 秒');
+  assert.ok(healthStaleMs({}) > healthIntervalMs({}), '阈值必须大于周期，否则前端会抢跑');
+  // 下限 45 秒：周期被配得极短时兜底。
+  assert.equal(healthStaleMs({ sessionHealthMinutes: 1 }), 120_000, '1 分钟周期 → 120 秒');
+  assert.equal(healthStaleMs({}, 30_000), 90_000, '周期 30 秒 → 90 秒');
 });
 
 test('0.3.1：handler 默认使用跟随周期的过期阈值（不是写死的 60 秒）', async () => {
   const dq = deferredQueue();
-  // 快照 3 分钟前：旧实现（60 秒阈值）会判过期，新实现（225 秒）不该判过期。
+  // 快照 3 分钟前：落在「周期 300 秒」之内，不该判过期（旧写死 60 秒的版本会误判）。
   const engine = fakeEngine(snapshot(3 * 60_000));
   const seen = [];
   const handler = createHealthRequestHandler({
@@ -430,10 +429,10 @@ test('0.3.1：handler 默认使用跟随周期的过期阈值（不是写死的 
   const res = fakeRes();
   await handler({ method: 'GET', url: '/api/mmy-knight/session-health' }, res);
   assert.equal(res.code, 200);
-  assert.equal(res.body.stale, false, '3 分钟前的快照在 225 秒阈值下仍算新鲜');
+  assert.equal(res.body.stale, false, '3 分钟前的快照在一个巡检周期内仍算新鲜');
   assert.equal(engine.state.scans, 0);
   assert.equal(dq.q.length, 0, '不该排后台刷新');
-  assert.equal(seen.at(-1).staleMs, 225_000);
+  assert.equal(seen.at(-1).staleMs, 360_000);
 });
 
 test('0.3.1：同步兜底默认关闭（配置与 handler 都按关算）', async () => {
@@ -455,4 +454,40 @@ test('0.3.1：同步兜底默认关闭（配置与 handler 都按关算）', asy
   assert.equal(dq.q.length, 1, '改为排一次后台刷新');
   dq.flush();
   assert.equal(engine.state.scans, 1);
+});
+
+test('0.3.1：正常巡检周期内反复 GET 不额外触发 scan（阈值不得早于定时器）', async () => {
+  // Codex 复核提出的场景：周期 300 秒，页面第 240 秒轮询。若阈值是 225 秒就会判过期、
+  // 排一次后台 scan，等于前端抢在定时器前面刷新。阈值 = 周期 + 余量后，这一轮必须安静。
+  const intervalMs = healthIntervalMs({});
+  const staleMs = healthStaleMs({}, intervalMs);
+  const engine = fakeEngine(snapshot(Math.floor(intervalMs - 60_000))); // 已过 240 秒
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({
+    engine,
+    defer: dq.defer,
+    enabled: () => true,
+    staleMs: () => staleMs,
+    fallbackEnabled: () => false,
+  });
+  for (let i = 0; i < 5; i += 1) {
+    const res = fakeRes();
+    await handler({ method: 'GET', url: '/api/mmy-knight/session-health' }, res);
+    assert.equal(res.code, 200);
+    assert.equal(res.body.stale, false, '周期内不算过期');
+  }
+  assert.equal(engine.state.scans, 0, '五次请求一次都没扫');
+  assert.equal(dq.q.length, 0, '也没排后台刷新');
+  assert.equal(handler.stats.background, 0);
+  // 超过「周期 + 余量」才允许排一次，且只排一次（并发合并）。
+  engine.state.result = snapshot(intervalMs + 120_000);
+  for (let i = 0; i < 3; i += 1) {
+    const res = fakeRes();
+    await handler({ method: 'GET', url: '/api/mmy-knight/session-health' }, res);
+    assert.equal(res.body.stale, true, '真迟到了才判过期');
+  }
+  assert.equal(dq.q.length, 1, '三次请求只排一次后台刷新');
+  dq.flush();
+  assert.equal(engine.state.scans, 1);
+  assert.equal(handler.stats.coalesced, 2, '另外两次被合并');
 });
