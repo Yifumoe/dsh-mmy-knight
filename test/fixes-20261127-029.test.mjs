@@ -221,3 +221,32 @@ test('0.2.9 分类器：正文 recovery 旧行归「历史未知」，不冒充�
   assert.equal(classifyRepeatRow({ tool: 'hit', kind: 'loop' }), 'toolHit');
   assert.equal(classifyRepeatRow({ tool: 'fused', kind: 'loop' }), 'toolSuppressed');
 });
+
+// ---------------------------------------------------------------------------
+// 0.2.9 回归 5：0.2.8「普通拦截」形状与冷却放行跨版本口径（Codex 复审 2026-11-27 第四封）
+// ---------------------------------------------------------------------------
+
+test('0.2.9 分类器：0.2.8 普通拦截（fused:false + where + used）算截断，不冒充历史熔断', () => {
+  // 真台账实测形状（~/.dsh/cache/repeat-guard.jsonl，1645 行）：
+  //   fused=false where=text recover=undefined  7 条
+  //   fused=false where=reasoning outcome=dedup-pass  4 条
+  // 前者是按阈值截断的「普通拦截」，后者是去重放行，两条完全不同。
+  assert.equal(classifyRepeatRow({ kind: 'sent', fused: false, used: 2, where: 'text' }), 'truncated');
+  assert.equal(classifyRepeatRow({ kind: 'sent', fused: false, used: 2, where: 'reasoning' }), 'truncated');
+  // 去重放行仍优先认 outcome。
+  assert.equal(classifyRepeatRow({ fused: false, outcome: 'dedup-pass', where: 'reasoning' }), 'dedupPass');
+  // 缺 where 的 fused:false 无法确认段落，但「没熔断却记了行」只能是拦截，仍归截断。
+  assert.equal(classifyRepeatRow({ fused: false }), 'unknown', '没有 where 也没有 used 时保持 unknown，不硬判');
+});
+
+test('0.2.9 分类器：冷却放行跨版本走同一档（新行带 streamOutcome:passed 也不能变成「熔断放行」）', () => {
+  const oldRow = { kind: 'sent', fused: true, recover: 'cooldown-pass', where: 'reasoning' };
+  const newRow = { kind: 'sent', fused: true, recover: 'cooldown-pass', where: 'reasoning', streamOutcome: 'passed' };
+  assert.equal(classifyRepeatRow(oldRow), 'cooldownPass');
+  assert.equal(classifyRepeatRow(newRow), 'cooldownPass', '同一种冷却放行不能因为版本不同被算进两档');
+  // 面板与统计工具对这两行必须给同一个数。
+  const tally = tallyRepeatRows([oldRow, newRow]);
+  assert.equal(tally.counts.cooldownPass, 2);
+  assert.equal(tally.counts.passed, 0, '冷却放行不该同时算进熔断放行');
+});
+
