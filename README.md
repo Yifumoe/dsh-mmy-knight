@@ -11,6 +11,32 @@ DSH 的「小伊的守护骑士」：拦住模型复读打转、催它别闷头�
 | 思考语言 | 每轮注入中文思考约束；流式检测思考段里的英文，strict 模式经 `agent/turn-stopping` 推「用中文重来」 |
 | 调度器重试 | `dsh-schedule` 在「到点任务全失败」时不再排下一次 timer，任务会永久休眠；每 60 秒调一次 `requestDrive()` 让它重新扫描 |
 
+## 0.3.4：工作线程生命周期（卸载/失败/超时三条分开）（2026-11-28）
+
+**起因**：0.3.2 把解压+解析搬进 `worker_threads` 后主线程延迟从 11386ms 降到 12ms，但线程的生命周期没写全。Codex 复核指出三条，我逐条实测都成立。
+
+**一、`error` 事件让线程功能永久瘫痪**。`health-worker-pool.js` 原来 `w.on('error')` 置 `broken = true`，`ensure()` 是 `if (disposed || broken) return null` —— 抛错一次就再也不 spawn，而 `exit` 路径只清 worker 能重建，两条失败路径行为不一致。现在两者都只是「本代结束」，重建统一受退避闸控制。
+
+**二、取消与失败塌成同一种返回值**。`dispose()` 原来把挂起请求 `resolve(null)`，与「线程坏了」完全同形，调用方 `refresh()` 见 null 就退回同步扫 —— 实测卸载后仍同步扫 6176ms 并写快照。现在取消返回 `{cancelled:true}`，`refresh` 见它直接返回 `via:'cancelled'`，**不扫、不写盘**；普通失败仍是 null，可退回同步。
+
+**三、没有超时**。线程卡死在一次 `postMessage` 上调用方永远等不到。现在 `timeoutMs`（默认 120 秒，正常一轮 1.7–3 秒）兜底：超时记一次失败、终止该代、返回 null。
+
+**另两处（同一根因：`in-flight` 放错了层）**：
+
+- HTTP handler 自己的 `inflight` 只合并**请求**，拦不到定时 tick（tick 不经 handler），同一引擎连调两次 `refresh` 会各起一轮、白扫全盘。现在 `inflight` 收进引擎，`refresh()` 返回的 Promise 对象身份相同，`refreshStats().coalesced` 记合并次数。
+- handler 的 `isRefreshing()` 只看自己的 inflight，引擎里正跑着一轮也会判「没在扫」。现在两者取或。
+
+**退避口径**（Codex 定）：按单调时钟记 `nextAttemptAt = now + min(上限, 基数 × 2^(n-1))`，基数 30 秒、上限 10 分钟；GET 轮询次数不消耗退避，扫描成功即清零重置；到上限仍按上限间隔重试，**默认不自动回同步** —— 同步扫描只留给显式开启的兜底。
+
+**测试**：154 → **164 例**全绿。新增两个文件：
+
+- `test/health-lifecycle.test.mjs` 六例：退避按 2 的幂增长并封顶；`error` 后不进永久瘫痪、退避到期能重建；`exit` 与 `error` 同路径；**取消返回 cancelled 而失败返回 null**（对照断言）；超时真的等过阈值并终止线程；成功清零退避闸。
+- `test/health-refresh.test.mjs` 四例：并发两次 `refresh` 拿到**同一个 Promise 对象**、只起一轮；卸载后 `via:'cancelled'` 且 `scan`/`scanAsync` 都没被调用、状态文件不存在；卸载后正在飞的那轮结束后后续一律 cancelled；成功一轮记下 `last.trigger`。
+
+**为什么必须留 `impl` 注入点**：这两条只能在可控扫描上验证，而真扫全盘 25 秒。踩到的坑是「直接给 `engine.scanAsync` 赋值」根本没用 —— `refresh` 走的是闭包里的函数声明，属性覆盖影响不到，测试会静默测到真实现上去。
+
+**诊断**：`debug.refresh` 输出 `{inflight, coalesced, count, last:{trigger,via,at,ok}, disposed, worker:{failures,nextAttemptAt,lastError,spawns,hasWorker,backoffMs}}`。
+
 ## 0.3.3：诊断元数据 + 夹具测试替换空断言（2026-11-28）
 
 **起因**：0.3.2 上线后我拿「GET 7–10ms + 响应体 tookMs=2809」当「扫描在后台跑所以没卡请求」的证据，Codex 复核指出这个因果链是假的——handler 只返回**已有快照**，那 7ms 只证明读快照快，跟该轮扫描走线程还是同步兜底毫无关系。更关键的是快照里**根本没有 `via` 字段**，从响应体读不出这轮在哪跑的。
@@ -27,7 +53,7 @@ DSH 的「小伊的守护骑士」：拦住模型复读打转、催它别闷头�
 
 旧的两例保留形状但改了名字与诊断输出：环境无会话时 `t.diagnostic()` 明说「本机没有近两天会话，这一例退化为形状检查」，不再假装通过就是证明。
 
-**测试**：149 → **154 例**全绿（15.6 秒）。
+**测试**：149 → **154 例**全绿（15.6 秒；0.3.4 起为 164 例）。
 ## 0.3.2：会话巡检搬进工作线程（2026-11-28）
 
 **为什么搬**：分段计时（55 会话 / 131.9MB / 3 天）——目录枚举 39.1ms、台账 5.9ms、读盘 113ms(1%)、**解压 6514ms(61%)、JSONL 解析 4002ms(38%)**，合计 10630ms。读盘只占 1%，所以「按偏移只读」这个方向被实测否决；该搬的是解压+解析这 99%。

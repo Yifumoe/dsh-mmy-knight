@@ -28,11 +28,13 @@ test('工作线程扫描：结果与同步 scanSessions 逐字段一致（依赖
   }
 });
 
-test('dispose 之后 scan 返回 null，不抛', async () => {
+test('dispose 之后 scan 返回 cancelled，不抛（0.3.4 语义变更）', async () => {
   const a = createWorkerScanner({ log: () => {} });
   a.dispose();
   const r = await a.scan({ maxAgeDays: 3, limit: 60 });
-  assert.equal(r, null);
+  // 0.3.4 之前这里也返回 null，与「线程失败」塌成同一种；调用方见 null 会退回同步扫，
+  // 卸载后再扫 6 秒并把快照写脏。现在取消显式返回 cancelled，调用方据此直接停手。
+  assert.deepEqual(r, { cancelled: true });
 });
 
 test('连续两次 scan 共用同一个线程（增量状态不丢；本机有会话时才有证明力）', async (t) => {
