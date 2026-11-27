@@ -168,16 +168,47 @@ test('readGuardRows：单卷超阈值时只读尾部，并显式标注截尾（�
   }
 });
 
-test('readGuardRows：缺 at 的行保留并排最前（时间窗不能让它凭空消失）', () => {
+test('readGuardRows：缺 at 的记录不混进时间窗计数，只用 undatedCount 报条数', () => {
+  // 2026-11-28 0.3.1（Codex 复核）：旧口径是「缺 at 的行保留在任何窗口里」，
+  // 结果同一条记录同时计入今天、近三天、近七天——窗口越窄失真越大。
+  // 新口径：不设时间窗时全量纳入；设了时间窗就剔除，并单独报 undatedCount。
   const dir = tmp();
   try {
     writeRows(dir, VOL, [
       { id: 'no-at', sessionId: 's1', kind: 'loop' },
+      { id: 'bad-at', at: 'not-a-date', sessionId: 's1', kind: 'loop' },
       { at: ago(5 * DAY), id: 'very-old' },
       { at: ago(HOUR), id: 'recent' },
     ]);
     const rows = readGuardRows(dir, { days: 1 });
-    assert.deepEqual(rows.map((r) => r.id), ['no-at', 'recent'], '缺 at 保留且排最旧，5 天前的按时间窗过滤');
+    assert.deepEqual(rows.map((r) => r.id), ['recent'], '时间窗内只剩真的在窗里的那条');
+    assert.equal(rows.undatedCount, 2, '缺 at 与不可解析 at 都算时间未知，且不参与分类计数');
+    // 不设时间窗（days 不传）时全量纳入，时间未知的行不能凭空消失。
+    const all = readGuardRows(dir);
+    assert.equal(all.length, 4, '不设时间窗：四条都纳入');
+    assert.equal(all.undatedCount, 2, '全量口径也照实报时间未知条数');
+    const undated = all.filter((r) => !Number.isFinite(Date.parse(r.at ?? ''))).map((r) => r.id);
+    assert.deepEqual(undated.sort(), ['bad-at', 'no-at'], '时间未知的两条都在全量里，不会凭空消失');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('repeatGuardStats：时间窗内剔掉无时间戳记录，并明确提示条数', () => {
+  const dir = tmp();
+  try {
+    const T = Date.now();
+    writeRows(dir, VOL, [
+      { id: 'no-at', sessionId: 's1', kind: 'sent', count: 3 },
+      { at: new Date(T - HOUR).toISOString(), id: 'fresh', sessionId: 's1', kind: 'sent', count: 3 },
+    ]);
+    const out = repeatGuardStats({ cacheDir: dir }, { days: 1 });
+    assert.ok(out.includes('最近 1 天 1 条'), out);
+    assert.ok(out.includes('另有 1 条无时间戳记录未计入时间窗'), out);
+    // days 显式传 null = 全量台账：不该出现那句剔除提示，标题也不能出现 null。
+    const all = repeatGuardStats({ cacheDir: dir }, { days: null });
+    assert.ok(!all.includes('无时间戳记录未计入时间窗'), all);
+    assert.ok(all.includes('全量台账 2 条'), all);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

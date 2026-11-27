@@ -7,6 +7,8 @@ import path from 'node:path';
 import {
   createHealthRequestHandler,
   healthFallbackMs,
+  healthIntervalMs,
+  healthStaleMs,
   HEALTH_FALLBACK_MS,
   HEALTH_STALE_MS,
   readGuardHits,
@@ -332,7 +334,8 @@ test('非 GET 一律 405，且不触发扫描', async () => {
 
 test('兜底阈值取 10 分钟：配置可覆盖，下限 60 秒', () => {
   assert.equal(HEALTH_FALLBACK_MS, 10 * 60_000, '默认兜底阈值 = 两个默认巡检周期（5 分钟）');
-  assert.equal(HEALTH_STALE_MS, 60_000, '过期阈值 = 前端轮询间隔');
+  // 0.3.1：HEALTH_STALE_MS 降级为兜底常量，真正的过期阈值跟随巡检周期（healthStaleMs）。
+  assert.equal(HEALTH_STALE_MS, 60_000, '兜底常量仍是 60 秒（拿不到配置时才用）');
   assert.equal(healthFallbackMs({}), 600_000);
   assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 30 }), 30 * 60_000);
   assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 0 }), 600_000, '0 当非法值回默认');
@@ -376,12 +379,80 @@ test('readGuardHits 走共用读取：轮转卷（.1）里的记录也能算进�
 test('readGuardHits：目录不存在 / 台账是坏行也不抛', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knight-health-guard-bad-'));
   try {
-    fs.writeFileSync(path.join(dir, GUARD_LOG_NAME), '{坏行\n{"sessionId":"s2","kind":"loop"}\n', 'utf8');
+    const at = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(dir, GUARD_LOG_NAME),
+      `{坏行\n${JSON.stringify({ at, sessionId: 's2', kind: 'loop' })}\n${JSON.stringify({ sessionId: 's3', kind: 'loop' })}\n`,
+      'utf8',
+    );
     const hits = readGuardHits(path.join(dir, 'not-exist'), { days: 1 });
     assert.equal(hits.size, 0);
     const ok = readGuardHits(dir, { days: 1 });
     assert.equal(ok.get('s2').loop, 1, '坏行跳过、正常行保留');
+    // 0.3.1：没有时间戳的行不进时间窗计数（只计入 undatedCount）。
+    assert.equal(ok.has('s3'), false, '缺 at 的记录不混进按天统计');
+    assert.equal(ok.undatedCount, 1, '但条数要报出来');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('0.3.1：过期阈值跟随巡检周期，不再固定 60 秒', () => {
+  // 默认巡检 5 分钟 → 阈值取周期 0.8 倍减 15 秒 = 225 秒；页面开着轮询不会再每分钟判过期。
+  assert.equal(healthIntervalMs({}), 5 * 60_000);
+  assert.equal(healthStaleMs({}), 225_000);
+  assert.equal(healthStaleMs({ sessionHealthMinutes: 10 }), 465_000, '10 分钟周期 → 465 秒');
+  // 下限 45 秒：周期一分钟只算出 33 秒，必须夹回 45 秒，否则轮询一次就判过期。
+  assert.equal(healthStaleMs({ sessionHealthMinutes: 1 }), 45_000);
+  // 上限是周期本身，且优先级高于下限：周期 30 秒时下限 45 秒没有意义（阈值比周期还长），
+  // 结果必须夹回周期 30 秒，否则「过期」判定永远等不到定时器下一轮。
+  assert.equal(healthStaleMs({}, 30_000), 30_000, '上限（周期）压过下限');
+  assert.equal(healthStaleMs({}, 60_000), 45_000, '周期 60 秒 → 45 秒');
+});
+
+test('0.3.1：handler 默认使用跟随周期的过期阈值（不是写死的 60 秒）', async () => {
+  const dq = deferredQueue();
+  // 快照 3 分钟前：旧实现（60 秒阈值）会判过期，新实现（225 秒）不该判过期。
+  const engine = fakeEngine(snapshot(3 * 60_000));
+  const seen = [];
+  const handler = createHealthRequestHandler({
+    engine,
+    defer: dq.defer,
+    enabled: () => true,
+    // 照 registerSessionHealth 的生产接线：schema 没配过时也按 0 算（兜底默认关）。
+    staleMs: () => healthStaleMs({}),
+    debug: () => {
+      const d = { staleMs: healthStaleMs({}), intervalMs: healthIntervalMs({}) };
+      seen.push(d);
+      return d;
+    },
+  });
+  const res = fakeRes();
+  await handler({ method: 'GET', url: '/api/mmy-knight/session-health' }, res);
+  assert.equal(res.code, 200);
+  assert.equal(res.body.stale, false, '3 分钟前的快照在 225 秒阈值下仍算新鲜');
+  assert.equal(engine.state.scans, 0);
+  assert.equal(dq.q.length, 0, '不该排后台刷新');
+  assert.equal(seen.at(-1).staleMs, 225_000);
+});
+
+test('0.3.1：同步兜底默认关闭（配置与 handler 都按关算）', async () => {
+  const dq = deferredQueue();
+  // 快照老于兜底阈值 10 分钟，但默认配置下不该同步补扫，只排后台刷新。
+  const engine = fakeEngine(snapshot(30 * 60_000));
+  const handler = createHealthRequestHandler({
+    engine,
+    defer: dq.defer,
+    staleMs: () => healthStaleMs({}),
+    // 生产接线的默认值就是 0（schema sessionHealthFallbackScan default 0）。
+    fallbackEnabled: () => Number(0 ?? 0) !== 0,
+  });
+  const res = fakeRes();
+  await handler({ method: 'GET', url: '/api/mmy-knight/session-health' }, res);
+  assert.equal(res.code, 200);
+  assert.equal(res.body.syncScanned, false, '默认关闭时绝不在请求内同步扫');
+  assert.equal(engine.state.scans, 0);
+  assert.equal(dq.q.length, 1, '改为排一次后台刷新');
+  dq.flush();
+  assert.equal(engine.state.scans, 1);
 });
