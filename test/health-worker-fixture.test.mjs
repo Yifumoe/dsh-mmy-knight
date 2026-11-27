@@ -125,6 +125,8 @@ test('lastScan 诊断：同步记 sync、线程记 async、scanId 递增、gener
   }
 });
 
-test('cleanup', () => {
+// 2026-11-28 审计 D4：原来用 test('cleanup') 当 after —— 那是「多一个用例」不是「跑完清理」，
+// 用例顺序或 --test-only 一变就漏删临时目录。改成真正的 after 钩子。
+test.after(() => {
   fs.rmSync(HOME, { recursive: true, force: true });
 });

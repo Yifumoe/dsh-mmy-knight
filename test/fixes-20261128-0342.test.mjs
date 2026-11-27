@@ -7,7 +7,7 @@ import zlib from 'node:zlib';
 
 import { scanSessions } from '../lib/health.js';
 import { createWorkerScanner, BACKOFF_BASE_MS } from '../lib/health-worker-pool.js';
-import { stripCodeTail, pruneMap, stripCode } from '../lib/repeat.js';
+import { stripCodeTail, pruneMap, stripCode, analyzeRepeat, THOUGHT_MIN_CHARS } from '../lib/repeat.js';
 
 // 2026-11-28 0.3.4.2（五路审计剩余四条）：
 //   A2/A3 增量复用判据：只看 size 会漏掉「同尺寸改写」与「原地变长重写」。
@@ -147,5 +147,31 @@ test('F5 剪枝：取不到时间时退回插入顺序，不抛错', () => {
   const plain = new Map([['x', 1], ['y', 2], ['z', 3]]);
   pruneMap(plain, 2);
   assert.deepEqual([...plain.keys()], ['y', 'z'], '不传 getTs 时保持旧语义');
+});
+
+// ---------------------------------------------------------------- F1 思考段 600 字门槛（审计 F1）
+
+test('F1 门槛：短思考（89 字 30 行「写。」）判据本身能命中，但被 THOUGHT_MIN_CHARS 挡住', () => {
+  // 门槛是流式通道门外那道 if，不在 analyzeRepeat 里 —— 所以两件事要分开断言，
+  // 否则下次把门槛调小、判据没生效也看不出来。
+  const text = Array.from({ length: 30 }, () => '写。').join('\n');
+  assert.ok(text.length < THOUGHT_MIN_CHARS, `样本必须短于门槛，实际 ${text.length}`);
+
+  const hit = analyzeRepeat(stripCodeTail(text), { echoMin: 2, paraMin: 3, sentMin: 5, loopMin: 4, shortRepeatMin: 8, maxRunMin: 10, nudgeRun: 3 });
+  assert.ok(hit, '判据本身应该在 89 字上命中（否则这条测的就不是门槛）');
+  assert.equal(hit.kind, 'echo');
+  assert.ok(hit.count >= 3);
+
+  // 门槛语义：不到门槛不判 = 整段放行
+  const wouldJudge = text.length >= THOUGHT_MIN_CHARS;
+  assert.equal(wouldJudge, false, '门槛应挡住这段短思考');
+});
+
+test('F1 门槛：过门槛后同一段文本会被判据接住（数字不被随手改小）', () => {
+  assert.equal(THOUGHT_MIN_CHARS, 600, '门槛数字被改必须同步改文档与这条断言');
+  const text = Array.from({ length: 240 }, () => '写。').join('\n');
+  assert.ok(text.length >= THOUGHT_MIN_CHARS, `样本必须过门槛，实际 ${text.length}`);
+  const hit = analyzeRepeat(stripCodeTail(text), { echoMin: 2, paraMin: 3, sentMin: 5, loopMin: 4, shortRepeatMin: 8, maxRunMin: 10, nudgeRun: 3 });
+  assert.ok(hit && hit.count >= 3, '过门槛后必须命中');
 });
 

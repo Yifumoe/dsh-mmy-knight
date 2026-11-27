@@ -187,7 +187,8 @@ test('guardStream：一旦 detected，后续 chunk 不再累积也不再重扫�
     const lines = logLines(dir);
     assert.equal(lines.length, 1, '命中后不得重复 appendLog');
     // 宽松上限：短路后每 chunk 只是透传，1.6MB 不该超过 2 秒
-    assert.ok(ms < 2000, `短路后耗时应远低于 2s，实际 ${ms.toFixed(0)}ms`);
+    // 2026-11-28 审计 D6：原阈值 2000ms 过宽（实测短路后只有十几毫秒），改成 500ms 才拦得住回归。
+    assert.ok(ms < 500, `短路后耗时应远低于 500ms，实际 ${ms.toFixed(0)}ms`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
