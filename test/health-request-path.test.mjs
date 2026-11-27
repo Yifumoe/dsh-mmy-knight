@@ -1,0 +1,387 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  createHealthRequestHandler,
+  healthFallbackMs,
+  HEALTH_FALLBACK_MS,
+  HEALTH_STALE_MS,
+  readGuardHits,
+} from '../lib/health.js';
+import { GUARD_LOG_NAME, readGuardRows } from '../lib/repeat.js';
+
+/**
+ * 会话健康 HTTP 请求路径的测试（2026-11-28，0.3.0 第四条修复）。
+ *
+ * 病灶（旧代码 health.js 里）：
+ *   let result = engine.build();
+ *   if (enabled() && (!result || Date.now() - Number(result.at || 0) > 60_000)) result = engine.scan();
+ * 前端每 60000ms 轮询一次 → 每次都判过期 → 每次都在请求线程里同步扫盘。
+ * 实测（.cache/probe-knight-scan.mjs，51 会话）：首次 scan 6331ms、二次 37ms，build() 0ms。
+ *
+ * 新约定：请求路径只读快照；过期就排一次后台刷新（并发合并），立即返回；
+ * 只有「有快照但老于 10 分钟且当前没在扫」才同步补扫一次（可配置开关关掉）。
+ *
+ * 这里用「可手动 flush 的 defer 队列」当注入点：defer 回调还没跑就说明后台扫描没开始，
+ * 于是「handler 已经 resolve 但 scan 计数仍是 0」就是「请求路径没同步扫盘」的直接证据。
+ */
+
+/** 假 engine：build() 返回可控快照，scan() 只计数并更新快照（不碰磁盘）。 */
+function fakeEngine(initial, { scanMs = 0 } = {}) {
+  const state = { result: initial, scans: 0, buildCalls: 0 };
+  return {
+    state,
+    build() {
+      state.buildCalls += 1;
+      return state.result;
+    },
+    scan() {
+      state.scans += 1;
+      // scanMs 只是让人看得懂「这一步本来是同步阻塞的」，测试里不真睡
+      void scanMs;
+      state.result = {
+        at: Date.now(),
+        summary: { total: 1, warn: 0, watch: 0, ok: 1, recentWarn: 0, recentWatch: 0, recentOk: 1 },
+        sessions: [
+          {
+            id: 'session-a',
+            title: '测试会话',
+            turns: 12,
+            level: 'ok',
+            recentLevel: 'ok',
+            mtime: Date.now(),
+            toolHits: 2,
+            guardTruncated: 1,
+            guardFusedTruncated: 0,
+            guardPassed: 3,
+            guardUnknown: 0,
+          },
+        ],
+        scanned: 1,
+        changed: 1,
+        tookMs: 1,
+      };
+      return state.result;
+    },
+  };
+}
+
+/** 可控 defer：回调先排队，测试显式 flush 才执行（模拟 setImmediate/setTimeout）。 */
+function deferredQueue() {
+  const q = [];
+  return {
+    q,
+    defer(fn) {
+      q.push(fn);
+    },
+    flush() {
+      const jobs = q.splice(0, q.length);
+      for (const fn of jobs) fn();
+      return jobs.length;
+    },
+  };
+}
+
+/** 假 http：把 writeHead/end 收进 res 对象，拿到状态码与已解析的 body。 */
+function fakeRes() {
+  const res = {
+    code: 0,
+    headers: null,
+    body: null,
+    raw: '',
+    ended: false,
+    writeHead(code, headers) {
+      res.code = code;
+      res.headers = headers;
+      return res;
+    },
+    end(chunk) {
+      res.raw = chunk === undefined ? '' : String(chunk);
+      res.ended = true;
+      try {
+        res.body = JSON.parse(res.raw);
+      } catch {
+        res.body = null;
+      }
+      return res;
+    },
+  };
+  return res;
+}
+
+function snapshot(ageMs, extra = {}) {
+  return {
+    ok: true,
+    at: Date.now() - ageMs,
+    summary: { total: 1, warn: 0, watch: 0, ok: 1, recentWarn: 0, recentWatch: 0, recentOk: 1 },
+    sessions: [
+      {
+        id: 'session-a',
+        title: '测试会话',
+        turns: 12,
+        level: 'ok',
+        recentLevel: 'ok',
+        mtime: Date.now(),
+        toolHits: 2,
+        guardTruncated: 1,
+        guardFusedTruncated: 0,
+        guardPassed: 3,
+        guardUnknown: 0,
+      },
+    ],
+    scanned: 1,
+    changed: 0,
+    tookMs: 0,
+    ...extra,
+  };
+}
+
+async function get(handler, url = '/api/mmy-knight/session-health') {
+  const res = fakeRes();
+  await handler({ method: 'GET', url }, res);
+  return res;
+}
+
+test('请求路径不再同步扫盘：快照新鲜时反复 GET 一次 scan 都不触发', async () => {
+  const engine = fakeEngine(snapshot(0));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+
+  for (let i = 0; i < 10; i++) {
+    const res = await get(handler);
+    assert.equal(res.code, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.pending, false);
+    assert.equal(res.body.stale, false);
+    assert.equal(res.body.sessions.length, 1);
+  }
+  assert.equal(engine.state.scans, 0, '快照新鲜时请求路径不许调 scan');
+  assert.equal(dq.q.length, 0, '也不该排后台刷新');
+  assert.equal(handler.stats.requests, 10);
+  assert.equal(handler.stats.background, 0);
+  assert.equal(handler.stats.sync, 0);
+});
+
+test('快照过期：立即返回旧快照 + 排一次后台刷新，返回不等扫描', async () => {
+  const engine = fakeEngine(snapshot(HEALTH_STALE_MS + 5000));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+
+  const res = await get(handler);
+  assert.equal(res.code, 200);
+  // 关键断言：handler 已经返回，scan 还没被调用 —— 说明扫描被推到响应之后
+  assert.equal(engine.state.scans, 0, '过期时应排后台刷新，而不是在请求里同步扫');
+  assert.equal(dq.q.length, 1, '应排一次后台刷新');
+  assert.equal(res.body.stale, true, '过期要标出来，前端才能提示"可能不是最新"');
+  assert.equal(res.body.pending, false, '有旧快照就不算"首次加载中"');
+  assert.equal(res.body.sessions.length, 1, '过期也要先把旧快照给出去，不能返回空');
+  // scanning 表示"后台刷新已排队/在跑"（这一刻 scan 本身还没执行，engine.state.scans 仍是 0）
+  assert.equal(res.body.scanning, true, '后台刷新已排队');
+
+  dq.flush();
+  await handler.whenIdle();
+  assert.equal(engine.state.scans, 1, '后台刷新最终执行了一次');
+  assert.equal(handler.stats.background, 1);
+  assert.equal(handler.stats.sync, 0, '过期但未超兜底阈值：不许走同步分支');
+});
+
+test('并发请求合并：同时打进来只起一次扫描，其余复用同一个 inflight', async () => {
+  const engine = fakeEngine(snapshot(HEALTH_STALE_MS + 5000));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+
+  const results = await Promise.all([get(handler), get(handler), get(handler), get(handler), get(handler)]);
+  for (const r of results) {
+    assert.equal(r.code, 200);
+    assert.equal(r.body.sessions.length, 1);
+  }
+  assert.equal(dq.q.length, 1, '5 个请求只能排 1 次扫描');
+  assert.equal(engine.state.scans, 0);
+
+  dq.flush();
+  await handler.whenIdle();
+  assert.equal(engine.state.scans, 1, '并发请求只触发一次 scan');
+  assert.equal(handler.stats.background, 1);
+  assert.equal(handler.stats.coalesced, 4, '另外 4 个请求合并到同一个 inflight');
+});
+
+test('兜底开关关闭：快照再旧也绝不同步扫（只排后台刷新）', async () => {
+  const engine = fakeEngine(snapshot(HEALTH_FALLBACK_MS + 30 * 60_000));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({
+    engine,
+    defer: dq.defer,
+    fallbackEnabled: () => false,
+  });
+
+  const res = await get(handler);
+  assert.equal(engine.state.scans, 0, '开关关闭时请求路径永远不许同步 scan');
+  assert.equal(res.body.syncScanned, false);
+  assert.equal(dq.q.length, 1, '仍然排后台刷新，不能就这么放着不更新');
+  assert.equal(handler.stats.sync, 0);
+
+  dq.flush();
+  await handler.whenIdle();
+  assert.equal(engine.state.scans, 1, '关掉兜底只是不同步扫，后台刷新照常');
+});
+
+test('兜底开关打开：快照超过兜底阈值（10 分钟）且没在扫 → 请求内同步补扫一次', async () => {
+  const engine = fakeEngine(snapshot(HEALTH_FALLBACK_MS + 60_000));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+
+  const res = await get(handler);
+  assert.equal(engine.state.scans, 1, '超兜底阈值且空闲时应同步补扫');
+  assert.equal(res.body.syncScanned, true);
+  assert.equal(res.body.stale, false, '补扫后立刻拿到新快照');
+  assert.equal(res.body.at, engine.state.result.at);
+  assert.equal(dq.q.length, 0, '已同步扫过就不用再排后台');
+  assert.equal(handler.stats.sync, 1);
+});
+
+test('兜底不抢正在跑的后台刷新：已有 inflight 时不同步扫', async () => {
+  const engine = fakeEngine(snapshot(HEALTH_FALLBACK_MS + 60_000));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+
+  // 先排一个后台刷新（此刻它还没跑，inflight 已置位）
+  handler.refreshInBackground();
+  assert.equal(dq.q.length, 1);
+  const res = await get(handler);
+  assert.equal(engine.state.scans, 0, '正在扫的情况下不许再来一次同步扫');
+  assert.equal(res.body.scanning, true);
+  assert.equal(handler.stats.coalesced, 1);
+
+  dq.flush();
+  await handler.whenIdle();
+  assert.equal(engine.state.scans, 1);
+});
+
+test('无快照（首次启动）：返回 pending:true 而不是空表，且不阻塞等同步扫描', async () => {
+  const engine = fakeEngine(null);
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+
+  const res = await get(handler);
+  assert.equal(res.code, 200);
+  assert.equal(res.body.pending, true, '首次加载要能跟"0 个会话"区分开');
+  assert.equal(res.body.at, 0);
+  assert.deepEqual(res.body.sessions, []);
+  assert.equal(engine.state.scans, 0, '首次也不在请求里同步扫（注册时已有 void tick() 先扫一次）');
+  assert.equal(dq.q.length, 1);
+
+  dq.flush();
+  await handler.whenIdle();
+  const after = await get(handler);
+  assert.equal(after.body.pending, false);
+  assert.equal(after.body.sessions.length, 1);
+});
+
+test('总开关关闭：不扫、不排刷新，只把已有快照给出去', async () => {
+  const engine = fakeEngine(snapshot(HEALTH_FALLBACK_MS * 3));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer, enabled: () => false });
+
+  const res = await get(handler);
+  assert.equal(res.code, 200);
+  assert.equal(engine.state.scans, 0);
+  assert.equal(dq.q.length, 0, '关掉巡检就不该有任何扫描动作');
+  assert.equal(res.body.sessions.length, 1);
+
+  // 关掉巡检且没有快照 → 是「没有数据」，不是「加载中」，前端要显示 — 而不是转圈
+  const empty = createHealthRequestHandler({ engine: fakeEngine(null), defer: dq.defer, enabled: () => false });
+  const r2 = await get(empty);
+  assert.equal(r2.body.pending, false, '巡检关闭不许报"加载中"');
+  assert.deepEqual(r2.body.sessions, []);
+});
+
+test('返回结构保持前端字段：sessions 里的 toolHits / guard* 原样透传，sessionId 查询只回单条', async () => {
+  const engine = fakeEngine(snapshot(0));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+
+  const all = await get(handler);
+  const row = all.body.sessions[0];
+  for (const key of ['toolHits', 'guardTruncated', 'guardFusedTruncated', 'guardPassed', 'guardUnknown']) {
+    assert.equal(row[key] !== undefined, true, '前端消费的字段 ' + key + ' 不能丢');
+  }
+  assert.equal(row.guardTruncated, 1);
+  assert.equal(row.guardPassed, 3);
+
+  const one = await get(handler, '/api/mmy-knight/session-health?sessionId=session-a');
+  assert.equal(one.body.session.id, 'session-a');
+  assert.equal(one.body.session.guardPassed, 3);
+
+  const miss = await get(handler, '/api/mmy-knight/session-health?sessionId=nope');
+  assert.equal(miss.body.session, null);
+});
+
+test('非 GET 一律 405，且不触发扫描', async () => {
+  const engine = fakeEngine(snapshot(0));
+  const dq = deferredQueue();
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+  const res = fakeRes();
+  await handler({ method: 'POST', url: '/api/mmy-knight/session-health' }, res);
+  assert.equal(res.code, 405);
+  assert.equal(engine.state.scans, 0);
+  assert.equal(dq.q.length, 0);
+});
+
+test('兜底阈值取 10 分钟：配置可覆盖，下限 60 秒', () => {
+  assert.equal(HEALTH_FALLBACK_MS, 10 * 60_000, '默认兜底阈值 = 两个默认巡检周期（5 分钟）');
+  assert.equal(HEALTH_STALE_MS, 60_000, '过期阈值 = 前端轮询间隔');
+  assert.equal(healthFallbackMs({}), 600_000);
+  assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 30 }), 30 * 60_000);
+  assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 0 }), 600_000, '0 当非法值回默认');
+  assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 0.1 }), 60_000, '下限 60 秒');
+});
+
+test('readGuardHits 走共用读取：轮转卷（.1）里的记录也能算进面板', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knight-health-guard-'));
+  try {
+    const fresh = new Date().toISOString();
+    // 活跃卷只留一条，轮转卷放更早的两条：旧实现只读活跃卷 → 只看到 1 次；新实现两卷合读 → 3 次。
+    fs.writeFileSync(
+      path.join(dir, GUARD_LOG_NAME + '.1'),
+      [
+        JSON.stringify({ at: fresh, sessionId: 's1', kind: 'loop' }),
+        JSON.stringify({ at: fresh, sessionId: 's1', kind: 'loop' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, GUARD_LOG_NAME),
+      JSON.stringify({ at: fresh, sessionId: 's1', kind: 'loop' }) + '\n',
+      'utf8',
+    );
+
+    const hits = readGuardHits(dir, { days: 1 });
+    const row = hits.get('s1');
+    assert.ok(row, '应能按会话聚合出记录');
+    assert.equal(row.loop, 3, '轮转卷里的 2 条也要算进来（证明走的是 readGuardRows 而非只读活跃卷）');
+    assert.equal(row.total, 3);
+
+    // 与共用读取函数的读数一致：口径只有一份。
+    const rows = readGuardRows(dir, { days: 1 });
+    assert.equal(rows.length, 3);
+    assert.equal(rows.files.length, 2, '两卷都读到了');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readGuardHits：目录不存在 / 台账是坏行也不抛', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knight-health-guard-bad-'));
+  try {
+    fs.writeFileSync(path.join(dir, GUARD_LOG_NAME), '{坏行\n{"sessionId":"s2","kind":"loop"}\n', 'utf8');
+    const hits = readGuardHits(path.join(dir, 'not-exist'), { days: 1 });
+    assert.equal(hits.size, 0);
+    const ok = readGuardHits(dir, { days: 1 });
+    assert.equal(ok.get('s2').loop, 1, '坏行跳过、正常行保留');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

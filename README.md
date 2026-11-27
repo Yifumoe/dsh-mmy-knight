@@ -11,6 +11,46 @@ DSH 的「小伊的守护骑士」：拦住模型复读打转、催它别闷头�
 | 思考语言 | 每轮注入中文思考约束；流式检测思考段里的英文，strict 模式经 `agent/turn-stopping` 推「用中文重来」 |
 | 调度器重试 | `dsh-schedule` 在「到点任务全失败」时不再排下一次 timer，任务会永久休眠；每 60 秒调一次 `requestDrive()` 让它重新扫描 |
 
+## 0.3.0：四处性能与口径修复（2026-11-28）
+
+这一版不动判据，只动「怎么算」。四条都来自实测的阻塞点，逐条讲清解决什么、代价是什么。
+
+### 1. 语言守卫改几何扩步（`lib/thinking.js`）
+
+**问题**：旧实现每 200 字就把累积的思考全文整篇扫一遍，长度 n 的流要扫 n²/400 字，是 O(n²)。120k 字的思考实测阻塞 773.6 ms，再长就到几十秒量级——守卫自己把思考流卡住了。
+
+**做法**：检查点改几何扩步——前 5 次步长 200，之后每次 ×1.6（`CHECK_STEP=200` / `CHECK_KEEP=5` / `CHECK_GROWTH=1.6`），检查点数量随长度对数增长；流末尾再补一次终判，`lastCheckedLen` 记的是「上一次真正扫过的长度」，所以终判不会漏掉最后一段。
+
+**效果**：累计扫描量稳定在正文的 3.07–4.53 倍（线性常数倍，不再平方）；120k 从 773.6 ms 降到 14.8 ms，500k 只用 74.7 ms。一旦命中，后续 chunk 走 `stopped` 短路只透传不累积——6.48 MB 纯英文流命中后走完全程仅 10.5 ms。
+
+**代价**：检查点变稀，**短暂混进思考的英文前缀可能被后面的中文稀释、达不到 `MAX_CJK_RATIO` 而漏报**。换回来的是守卫不再阻塞长思考流（strict 模式下最多多花一次生成）。判据阈值一个字没动。
+
+### 2. 流式守卫先截尾窗再剥代码（`stripCodeTail`）
+
+**问题**：`analyzeRepeat` 只看 6000 字尾窗，但流式守卫每个 chunk 都把**全文**送进 `stripCode()` 剥代码块——围栏配对要扫全文，长思考同样 O(n²)。
+
+**做法**：新增 `stripCodeTail()`：先截 `STRIP_TAIL_FACTOR(3) × WINDOW_CHARS(6000) = 18000` 字尾窗，切点对齐行首；切点若落在围栏内部（`fenceOpenAt` 判定），前移到围栏开头行首，避免把代码块从中间切开导致剥离错位；剥完不足 6000 字就把窗口翻倍重来（最多 8 轮，兜底退回全文剥离）。流式守卫三处调用（思考段 `stripCode(thought)`、思考段 body 兜底、正文段 `stripCode(body)`）都改成尾窗剥离，正文两条判据共用一次剥离结果。
+
+**等价性**：剥离结果是 `stripCode(全文)` 的后缀，6000 字尾窗逐字符不变，判据输入完全一样（`test/stripcode-window.test.mjs` 用 200 组 fuzz + 60 组长文本随机切点守这条不变量）。**每 chunk 的扫描量从 O(n) 变成 O(18000) 常数**。
+
+### 3. 台账读取纳入轮转卷、两个入口共用一份实现（`readGuardRows`）
+
+**问题**：台账是追加型 jsonl，按 8 MiB 轮转成 `repeat-guard.jsonl.1`；`knight_repeat_stats` 和健康面板的 `readGuardHits` 各写一套「读活跃卷 + 尾部 2 MiB」，轮转后只看得到新卷，历史全丢（实测：轮转前 26000 行滚走，旧口径只剩 9000 条，新口径 35000 条）。
+
+**做法**：`lib/repeat.js` 新增 `readGuardRows(cacheDir, {days, now, maxBytes, tailBytes})`，作为台账**唯一读取入口**——活跃卷与 `.1` 轮转卷都读，坏行 / 半行 / 非对象跳过不抛，按 `at` 升序（缺 `at` 的排最前且保留）。分类仍走原有的 `classifyRepeatRow()` / `tallyRepeatRows()`，两个入口都调它，口径不可能再分叉。
+
+**代价**：单卷超过 8 MiB 时按尾部 2 MiB 截断读，统计的是「最近的一段」而不是完整台账；文案会显式标注「本次为截尾读取…不是完整台账」，别把截尾数字当全量。
+
+### 4. 巡检移出 HTTP 请求路径（`lib/health.js`）
+
+**问题**：`/api/mmy-knight/session-health` 旧实现在请求里同步 `engine.scan()` 扫会话事件流（冷启动实测 6.3 s），前端每次轮询都卡在扫盘上。
+
+**做法**：请求只读内存快照（`engine.build()`），过期就 `refreshInBackground()` 排队（`setImmediate` + fire-and-forget；并发请求合并进同一个 inflight，记 `stats.coalesced`）。返回体新增 `pending / stale / scanning / syncScanned`，`debug.backend` 带 `{requests, background, coalesced, sync, refreshing}`。前端 `useHealthData` 从 `setInterval` 改自调度 `setTimeout`（pending 3 秒、请求失败 5 秒、有快照 60 秒），面板 loading 显示「正在后台扫描会话，稍等几秒…」。
+
+**兜底**：真漏了两轮（休眠唤醒、时钟跳变、进程挂起后恢复）才在请求里同步补扫一次——阈值 `HEALTH_FALLBACK_MS = 10 分钟`（= 两个默认巡检周期），可配 `sessionHealthFallbackMinutes`（下限 60 秒）、开关 `sessionHealthFallbackScan`（默认开）。为什么不取 60 秒：那正好等于前端轮询间隔，每次轮询都会判过期，等于把同步扫盘原样搬回来、修复作废。
+
+**代价**：面板首次打开或刚重启时可能先看到「正在后台扫描」或「数据可能不是最新（后台正在刷新）」，比旧实现晚几秒才有数——这正是不阻塞请求换来的。
+
 ## 安装
 
 ```bash
@@ -100,10 +140,12 @@ dsh plugin --profile desktop add file:$(pwd)
 | `sessionHealthEnabled` | 1 | 巡检总开关（1 开 / 0 关） |
 | `sessionHealthMinutes` | 5 | 巡检间隔（分钟） |
 | `sessionHealthDays` | 3 | 只看最近几天的会话 |
+| `sessionHealthFallbackScan` | 1 | 兜底同步扫盘的开关（1 开 / 0 关）；关掉后请求永远只读快照 |
+| `sessionHealthFallbackMinutes` | 10 | 兜底阈值（分钟，下限 60 秒）：快照距今超过它、且当前没在扫，才在请求里同步补扫一次 |
 
 宿主侧零 token 读会话事件流（后台增量扫描），按轮统计 reasoning 里「短行（≤2 字）占比」和分句重复率。判据：至少 50 行起算，连续两轮 >0.15 报黄、单轮 >0.25（每 100 行）报红；分句 dedup 正常 ≥0.90、0.78–0.88 轻度、0.54–0.71 明显退化。另有三个补充信号：2–6 字分句单轮 ≥50 次、中文单字行单轮 ≥10 次且占比 ≥0.15、复读台账命中次数。**峰值只在 ≥50 行的轮里取**，否则一个 8 行的小轮会盖住真问题轮。
 
-复读台账从 `<cacheDir>/repeat-guard.jsonl` 读（和拦截写的是同一份），不是插件目录下的 `.cache`。
+复读台账从 `<cacheDir>/repeat-guard.jsonl` 读（和拦截写的是同一份），不是插件目录下的 `.cache`。**轮转卷 `repeat-guard.jsonl.1` 一起读**——0.3.0 起统一走 `lib/repeat.js` 的 `readGuardRows()`，`knight_repeat_stats` 与健康面板是同一个读取入口，轮转不再丢历史。
 
 台账分类只有一份实现：`lib/repeat.js` 的 `classifyRepeatRow()` / `tallyRepeatRows()`，健康面板（`readGuardHits`）与 `knight_repeat_stats` 共用。2026-11-27 之前两边各写一套 if，同一条 `tool:'fused'` 记录面板报「工具提醒被抑制」、统计工具报「熔断截断」，数字对不上。
 
@@ -126,7 +168,7 @@ dsh plugin --profile desktop add file:$(pwd)
 ## 开发
 
 ```bash
-npm test          # 判据 / 熔断 / 流截断 / 折叠 / 工具循环 / 过程纪律 / 调度重试 / 分帧 / 巡检周期 / 台账口径（83 例）
+npm test          # 判据 / 熔断 / 流截断 / 折叠 / 工具循环 / 过程纪律 / 调度重试 / 分帧 / 巡检周期 / 台账口径 / 尾窗剥离 / 几何扩步 / 请求路径（130 例，本机实测 34–43 秒）
 node --check lib/index.js
 ```
 
@@ -140,6 +182,9 @@ node --check lib/index.js
 - 熔断后强制交接**默认开启**：它会写 `memory/交接.md` 并调 `mmy_new_chat` 新建会话；不想要就设 `repeatGuardHandoff: 0`
 - 过程纪律默认关：注入成 user message 会被模型当正文引用，nudge 判据再把它当复读截断，形成死循环（2026-11-09 实测注入 546 次把输出切碎）
 - 调度器重试依赖 `ctx.root.get('schedule')`；宿主没有 schedule 服务时静默跳过
+- 思考语言守卫 0.3.0 起是几何扩步：检查点稀疏，**短暂混进思考的英文（几百字就被中文盖回去）可能漏报**；宁可漏判也不阻塞流，strict 模式下要更稳就得把 `repeatGuard` 之外的成本算进去
+- 会话健康面板的数据来自后台快照：`pending / stale` 时数字会比真实情况旧几秒到几分钟；兜底同步扫盘只在漏两轮后才触发，别把它当实时接口
+- 台账超过 8 MiB 的卷按尾部 2 MiB 截断读：`knight_repeat_stats` 与面板在这种情况下都是「最近一段」的统计，不是全量
 
 ## License
 
