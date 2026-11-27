@@ -105,6 +105,12 @@ dsh plugin --profile desktop add file:$(pwd)
 
 复读台账从 `<cacheDir>/repeat-guard.jsonl` 读（和拦截写的是同一份），不是插件目录下的 `.cache`。
 
+台账分类只有一份实现：`lib/repeat.js` 的 `classifyRepeatRow()` / `tallyRepeatRows()`，健康面板（`readGuardHits`）与 `knight_repeat_stats` 共用。2026-11-27 之前两边各写一套 if，同一条 `tool:'fused'` 记录面板报「工具提醒被抑制」、统计工具报「熔断截断」，数字对不上。
+
+档位共十种：`fold`（折叠）｜`suppressed`（限流暂存）｜`toolHit`（工具循环提醒）｜`toolSuppressed`（工具提醒被抑制）｜`dedupPass`（去重放行）｜`cooldownPass`（冷却放行）｜`truncated`（确认截断）｜`passed`（确认放行）｜`unknownFuse`（历史熔断·结果未知）｜`unknown`。
+
+**判定顺序**：折叠 / 限流暂存 / 工具事件 / 去重 → `streamOutcome`（0.2.9 起新行显式记录 `'truncated'` 或 `'passed'`）→ 旧行推断。旧行只认能确认的字段：`cooldown-pass`/`cooldown` 计冷却放行、`cooldown-cap` 计截断；**正文终处理那条（`where:'text'` 的 `recovery`/`handoff`/`exhausted`）在 0.2.8 其实没有截断却写了 `fused:true`，且台账跨版本无版本号，一律归「历史熔断·结果未知」，不冒充截断**。缺 `where` 的旧行同理——缺省是最不可信的信号，不能凭它判成思考段截断。
+
 前端经 `/api/mmy-knight/session-health` 取两个槽位（输入框右侧「健康」徽章），状态落 `<cacheDir>/knight-health.json`。定位：复读拦截管事前拦，这里管事后观测，判据同源、不分两处；要换会话前先看一眼这个徽章。
 
 ### 公共
@@ -118,7 +124,7 @@ dsh plugin --profile desktop add file:$(pwd)
 ## 开发
 
 ```bash
-npm test          # 判据 / 熔断 / 流截断 / 折叠 / 工具循环 / 过程纪律 / 调度重试 / 分帧 / 巡检周期（77 例）
+npm test          # 判据 / 熔断 / 流截断 / 折叠 / 工具循环 / 过程纪律 / 调度重试 / 分帧 / 巡检周期 / 台账口径（83 例）
 node --check lib/index.js
 ```
 

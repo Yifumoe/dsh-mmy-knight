@@ -504,13 +504,17 @@ test('guardStream：同指纹跨流第二次命中放行不重切（2026-11-11 �
   assert.ok(second.some((c) => c.type === 'reasoning-delta'), '放行时内容要照常透传');
 });
 
-test('repeatGuardStats：冷却放行不计入熔断截断（2026-11-11 口径修复）', () => {
+test('repeatGuardStats：冷却放行不计入熔断截断（2026-11-11 口径修复 + 11-27 历史档）', () => {
   const dir = tempDir();
   const now = new Date().toISOString();
   writeFileSync(
     join(dir, 'repeat-guard.jsonl'),
     [
+      // 2026-11-27 0.2.9：缺 where 的旧行不再硬判截断——缺省恰恰是最不可信的信号，
+      // 归「历史熔断·结果未知」（Codex 复审定稿口径），所以这条不再算熔断截断。
       JSON.stringify({ at: now, sessionId: 's', kind: 'loop', evidence: 'x', count: 3, fused: true, reason: 'fuse', recover: 'recovery' }),
+      // where:'reasoning' 的 fused 终处理确实截断（repeat.js 思考分支有 block-end + finish + return）。
+      JSON.stringify({ at: now, sessionId: 's', kind: 'loop', evidence: 'x', count: 3, fused: true, reason: 'fuse', recover: 'recovery', where: 'reasoning' }),
       JSON.stringify({ at: now, sessionId: 's', kind: 'loop', evidence: 'x', count: 4, fused: true, reason: 'cooldown', recover: 'cooldown-pass' }),
       JSON.stringify({ at: now, sessionId: 's', kind: 'loop', evidence: 'x', count: 5, fused: true, reason: 'cooldown', recover: 'cooldown' }),
       JSON.stringify({ at: now, sessionId: 's', kind: 'echo', evidence: 'y', count: 2, fused: false }),
@@ -521,5 +525,6 @@ test('repeatGuardStats：冷却放行不计入熔断截断（2026-11-11 口径�
   // 断言跟着口径走，别把格式变化当成代码退步。
   assert.ok(out.includes('熔断截断 1'), out);
   assert.ok(out.includes('冷却放行 2'), out);
+  assert.ok(out.includes('历史熔断·结果未知 1'), out);
   rmSync(dir, { recursive: true, force: true });
 });
