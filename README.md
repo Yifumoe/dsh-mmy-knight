@@ -36,7 +36,7 @@ dsh plugin --profile desktop add "file:$(pwd)"
 
 ```bash
 npm pack
-dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.5.7.tgz
+dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.6.tgz
 ```
 
 ### 确认安装
