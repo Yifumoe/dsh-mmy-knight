@@ -125,6 +125,29 @@ test('lastScan 诊断：同步记 sync、线程记 async、scanId 递增、gener
   }
 });
 
+test('同步和 Worker 发布的快照都保留会话坏帧诊断', async (t) => {
+  const dir = writeSession('sess-damaged', [bodyA]);
+  const badFrame = Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.alloc(24, 0x5a)]);
+  fs.appendFileSync(path.join(dir, 'session.v4.jsonl.zstd'), badFrame);
+  appendFrame('sess-damaged', turnStart(2) + '\n' + turnLine(2, 2) + '\n');
+
+  const engine = createSessionHealth({ cacheDir: path.join(HOME, 'cache-damaged'), home: HOME });
+  t.after(() => engine.dispose());
+  const sync = engine.scan();
+  const async = await engine.scanAsync();
+
+  for (const snapshot of [sync, async]) {
+    const row = snapshot.sessions.find((s) => s.id === 'sess-damaged');
+    assert.equal(row.turns, 2);
+    assert.equal(row.diagState, 'partial');
+    assert.equal(row.skippedFrames, 1);
+  }
+  assert.deepEqual(async.sessions, sync.sessions);
+  assert.deepEqual(async.summary, sync.summary);
+  assert.deepEqual(async.diagnostics, sync.diagnostics);
+  assert.deepEqual(JSON.parse(fs.readFileSync(engine.statePath, 'utf8')), async);
+});
+
 // 2026-11-28 审计 D4：原来用 test('cleanup') 当 after —— 那是「多一个用例」不是「跑完清理」，
 // 用例顺序或 --test-only 一变就漏删临时目录。改成真正的 after 钩子。
 test.after(() => {

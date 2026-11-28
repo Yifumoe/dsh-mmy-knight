@@ -197,3 +197,29 @@ test('正常成功会清空失败计数与退避闸', async () => {
   assert.equal(st.failures, 0);
   assert.equal(st.nextAttemptAt, 0, '退避闸应解除');
 });
+
+test('继任 Worker 成功后，前一代迟到的 exit 不会重新触发退避', async (t) => {
+  const clock = fakeClock();
+  const retired = fakeWorker();
+  const active = fakeWorker();
+  const workers = [retired, active];
+  const scanner = createWorkerScanner({ now: clock.now, createWorker: () => workers.shift() });
+  t.after(() => scanner.dispose());
+
+  const first = scanner.scan({});
+  retired.emit('error', new Error('first'));
+  assert.equal(await first, null);
+  clock.advance(BACKOFF_BASE_MS);
+
+  const recovered = scanner.scan({});
+  active.emit('message', { id: active.posted[0].id, ok: true });
+  assert.ok(await recovered);
+  retired.emit('exit', 1);
+  assert.equal(scanner.stats().failures, 0);
+  assert.equal(scanner.stats().nextAttemptAt, 0);
+
+  const next = scanner.scan({});
+  assert.equal(active.posted.length, 2);
+  active.emit('message', { id: active.posted[1].id, ok: true });
+  assert.ok(await next);
+});

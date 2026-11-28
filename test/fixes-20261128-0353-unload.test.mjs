@@ -28,6 +28,43 @@ function tmp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+test('webServer 重绑只注销旧路由，插件清理才关闭引擎', async (t) => {
+  const cache = tmp('knight-route-rebind-');
+  let pluginCleanup;
+  let bindRoute;
+  let registered = 0;
+  let unregistered = 0;
+  const ctx = {
+    effect(setup) { pluginCleanup = setup(); },
+    inject(_services, setup) {
+      setup({
+        effect(effectSetup) { bindRoute = effectSetup; },
+        webServer: {
+          register() {
+            registered += 1;
+            return () => { unregistered += 1; };
+          },
+        },
+      });
+    },
+  };
+
+  const engine = registerSessionHealth(ctx, { sessionHealthEnabled: 0 }, cache, cache);
+  t.after(() => {
+    pluginCleanup();
+    fs.rmSync(cache, { recursive: true, force: true });
+  });
+  const unbindFirst = bindRoute();
+  unbindFirst();
+  const unbindSecond = bindRoute();
+  t.after(unbindSecond);
+  assert.equal(registered, 2);
+  assert.equal(unregistered, 1);
+  assert.equal(engine.refreshStats().disposed, false);
+  pluginCleanup();
+  assert.equal((await engine.refresh('tick')).via, 'cancelled');
+});
+
 /** 造一份最小可写快照（引擎只 JSON.stringify，不校验字段）。 */
 function snapshot(at) {
   return {
