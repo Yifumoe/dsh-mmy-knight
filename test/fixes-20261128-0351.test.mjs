@@ -186,3 +186,48 @@ test('worker and sync produce the same diagnostics', async () => {
     scanner.dispose();
   }
 });
+// ---------- ⑥ 有一轮好数据 + 坏尾：不能判 corrupt（Codex 第六条边界一） ----------
+
+test('a session with usable turns plus a broken tail is tail_stalled, never corrupt', () => {
+  const id = 'sess-tailwithdata';
+  writeFrames(id, [frame(1)]);
+  const files = new Map();
+  const ok1 = scanSessions({ home: HOME, files });
+  assert.equal(ok1.sessions.find((s) => s.id === id).turns, 1);
+  assert.equal(ok1.diagnostics.filter((d) => d.id === id).length, 0, '只有好帧时不该有诊断');
+
+  appendBuf(id, Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.alloc(24, 0x45)]));
+  const r1 = scanSessions({ home: HOME, files });
+  assert.equal(r1.diagnostics.find((d) => d.id === id).reasonCode, 'incompleteTail');
+
+  const r2 = scanSessions({ home: HOME, files });
+  const d2 = r2.diagnostics.find((d) => d.id === id);
+  // 增量这一轮 decodedFrames 天然是 0；若只看它就会误判 corrupt。
+  assert.equal(d2.reasonCode, 'tail_stalled', '有可用数据时不能判成 corrupt');
+  assert.equal(d2.decodedFrames, 1, 'decodedFrames 是累计值');
+  assert.equal(r2.sessions.find((s) => s.id === id).diagState, 'tail_stalled', '行标记必须与诊断同源');
+});
+
+// ---------- ⑦ 中间坏帧的账不能因为后来追加正常帧就消失（边界二） ----------
+
+test('skipped middle frames stay reported after a later normal append', () => {
+  const id = 'sess-keepskip';
+  const bad = Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.alloc(40, 0x46)]);
+  writeFrames(id, [frame(1), bad, frame(2)]);
+  const files = new Map();
+  const r1 = scanSessions({ home: HOME, files });
+  assert.equal(r1.sessions.find((s) => s.id === id).diagState, 'partial');
+
+  appendBuf(id, frame(3));
+  const r2 = scanSessions({ home: HOME, files });
+  const row2 = r2.sessions.find((s) => s.id === id);
+  assert.equal(row2.turns, 3, '新追加的轮次要算进去');
+  assert.equal(row2.diagState, 'partial', '增量这一轮解出 ok，也不能把中间坏帧的账抹掉');
+  assert.equal(row2.skippedFrames, 1);
+
+  const full = scanSessions({ home: HOME, files: new Map() });
+  const rowF = full.sessions.find((s) => s.id === id);
+  assert.equal(rowF.diagState, 'partial', '全量重扫结论一致');
+  assert.equal(rowF.skippedFrames, 1);
+  assert.equal(rowF.turns, 3);
+});
