@@ -6,7 +6,7 @@
 
 | | |
 | --- | --- |
-| **当前版本** | 0.3.5.5 |
+| **当前版本** | 0.3.5.6 |
 | **测试** | `npm test` 全绿（本机约 4 秒；例数看末行输出，随用例增长） |
 | **运行要求** | Node.js >= 22.15（用到 `zlib.zstdDecompressSync`） |
 | **许可** | MIT |
@@ -112,7 +112,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 | `repeatGuardLoopMin` | 4 | 原地打转：短行重复多少次 |
 | `repeatGuardMaxRun` | 10 | 最长连续相同句数（实测正常思考最多 6 连、异常最少 45 连，10 落在空隙里；0 = 关） |
 | `repeatGuardShortRepeat` | 8 | 口头禅：同一极短句出现几次 |
-| `repeatGuardTinyRepeat` | 5 | 两字行口癖：≤2 字的行（「跑。」）在 40 行窗口里出现几次（还要占窗口 ≥10%；正文不翻倍） |
+| `repeatGuardTinyRepeat` | 5 | 两字行口癖：≤2 字的行（「跑。」）在 40 行窗口里出现几次（还要占窗口 ≥10%；正文不翻倍；受「也查正文」`repeatGuardBody` 总开关约束：关掉时这条也不跑） |
 | `repeatGuardBody` | 1 | 也查正文（默认开；正文重复是真实事故） |
 | `repeatGuardNudgeRun` | 3 | 系统提醒复读：连续几行含提醒标记算复读 |
 | `repeatGuardDedup` | 1 | 同指纹去重：截断后续流再命中只放行不重复 steer |
@@ -199,7 +199,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 | **原地打转** | 短行在窗口里重复 `repeatGuardLoopMin` 次 |
 | **最长连续相同句** | 句子级最长连续相同 `repeatGuardMaxRun` 句（`0` = 关；行首编号/缩进不同时行级判据会漏，这条补上） |
 | **口头禅** | 同一极短句出现 `repeatGuardShortRepeat` 次 |
-| **两字行口癖** | ≤2 字的行在 40 行窗口出现 `repeatGuardTinyRepeat` 次且占比 ≥10% |
+| **两字行口癖** | ≤2 字的行在 40 行窗口出现 `repeatGuardTinyRepeat` 次且占比 ≥10%（受「也查正文」`repeatGuardBody` 总开关约束：关掉时这条也不跑） |
 | **系统提醒复读** | 含「（过程纪律提醒）」标记的行连续 `repeatGuardNudgeRun` 行；单行里该标记出现 ≥5 次也直接命中 |
 | **工具调用重复** | 同参数同工具在最近 `repeatGuardToolWindow` 步里重复 `repeatGuardToolLoop` 次 |
 
@@ -329,7 +329,6 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 - **折叠默认关**：开启前要先在真实宿主上验成对 tool-call/tool-result 跨度遮蔽、上下文可见性、重载重扫三个场景
 - 调度器重试依赖 `ctx.root.get('schedule')`；宿主没有 schedule 服务时静默跳过
 - 健康面板数据来自后台快照：`pending / stale` 时比真实情况旧几秒到几分钟，别当实时接口
-- **`outputCompleteness` 在设置页没有输入框**：它在 `lib/config.js` 里有 Schema、每轮注入也真的读它，但 `lib/client.js` 的 `FIELDS` 表没收录，所以设置 → 插件 → 小伊的守护骑士里改不到，只能写 `cordis.patch.yml`。补一行 `FIELDS` 即可（留给代码侧，本 README 只如实记录）
 - **`lib/index.js:72` 的可选链守卫无需改动**：`typeof ctx?.tools?.register !== 'function'` 只是能力探测、本身不抛；`ctx.tools` 的可用性由同文件 `export const inject = ['tools']` 保证（可选链挡不住 cordis 的 Proxy，所以用 inject 声明而不是靠可选链兜底），真正的 `register` 调用另在 `try` 里。审计 C8 的「守卫写在 try 外」不构成缺陷
 - **坏帧诊断只救「还读得到」的文件**：整个文件 open/read 失败（权限、文件变成目录、盘掉了）只能进 `failed` 摘要；该会话若之前有统计行会标 `stale` 保留旧数字，但那之后的新轮次一概看不到
 
@@ -362,6 +361,27 @@ node --check lib/index.js
 上面 `debug.lastScan` / `debug.refresh` / `debug.backend` 三组故意**不放快照顶层**：`/session-health` 有「列表」和「按 sessionId 查」两条路径，顶层加字段会让两者不一致。（`diagnostics` / `frames` 是扫描结果本身，两条路径读同一份快照，所以留在顶层。）
 
 ## 版本历史
+
+### 0.3.5.6（2026-11-29）四条：兜底对齐 / tiny 随总开关 / 播报能力三态 / 巡检错误码分档
+
+前两条是「文档和实现打架」的收尾，后两条是 Codex 评审里「静默吞掉信息」的两处：**配置兜底与 Schema 默认值不一致**（把守卫关着的用户悄悄拖进守卫）、**播报文案写死工具名**（没装那个工具时模型照着做、失败还以为是自己的错）、**巡检 stat 一个 catch 全吞**（宿主换会话文件格式后，面板永远显示「一切正常」）。
+
+**① 总开关兜底 1 → 0。** `lib/repeat.js:1666` 原来是 `Number(cfg.repeatGuardEnabled ?? 1)`，与 `lib/config.js:11` 的 `Schema.natural().default(0)`、`lib/client.js:32` 的 `def: 0`、README:51「装完总开关是关的」三处都相反 —— 只在「配置对象里根本没这个键」时才会走到这个兜底（老版本快照、被清空的 settings、测试里只给 `cacheDir` 的 ctx），恰恰是那几种情况最需要「默认关」。改后 `?? 0`。补两条断言：空配置（只给 `cacheDir`）时复读样本原样透传、显式 `repeatGuardEnabled: 1` 时守卫真挂上并截断。
+
+**② 正文两字行判据不再绕开总开关。** `lib/repeat.js:1458`（`1454-1462` 区）原来是 `cfg.bodyGuard || cfg.tinyRepeatMin > 0` 两道闸，等于「只把 tiny 调大」就能绕过 `repeatGuardBody` 这个总开关去查正文，与 :116「也查正文（默认开）」、:202「受总开关约束」两处文档矛盾。现在收成单一闸门：`const strippedBody = cfg.bodyGuard ? stripCodeTail(body, { cursor: bodyFence }) : '';`，`bodyGuard = 0` 时正文通道整条不跑（tiny 判据、`analyzeRepeat` 都不跑）。做法与 :1309 同一处闸门保持一致，并同步改了 `repeat.js:366 / :389 / :569` 三处与实现矛盾的注释。
+
+**③ 播报与交流文案按能力三态现算（`lib/progress.js` `resolveNarrator`）。** 以前话术池和 `thinking.js` 的交流习惯直接写死 `mmy_say` / `sticker_send` / `qq_send_voice` / `mmy_restart`，模型照做但本机没装就成了「叫它做一件做不到的事」。新增 `lib/progress.js:179 resolveNarrator(ctx, cfg)`，返回 `{ names, state: 'available'|'unavailable'|'unknown', known, available, toolNames, tool }`：
+
+- **判据只看「宿主给不给本轮可用工具清单」**（`scope.toolNames` / `availableTools` / `agent.tools` / `session.tools` / `tools.available`，属性访问抛错也在同一个 try 里），**故意不看全局工具注册表** —— 全局已注册 ≠ 本轮可用，写进文案就会指一条走不通的路。
+- 拿不到清单、形状不对、抛错 → `unknown`：退回纯文字话术，一个工具名都不出现，措辞用「尝试播报 / 做不到就用一句话写清进展」，不承诺成功。
+- 十句话术在调用时（不是模块加载时）按能力现算、随机且不连续重复；`lib/progress.js:290-291` 每步只算一次，同时喂给 `lastStepWasSilent(agent, narrator.names)` 与 `pickProgressNudge(narrator)`，避免「判沉默认三种形态、生成话术只认一种」的口径漂移。`lib/thinking.js:54 styleReminder(narrator)` 同源。
+- 可选别名 `cfg.narratorTools`（数组或逗号分隔字符串）并进 names，**这是只读别名、不写进 `lib/config.js` 的 Schema**，所以本版配置表没有新行。
+
+**④ 会话文件读取按错误码分档，新增文件级诊断 `fileIssues`。** `lib/health.js:207-243` 原来 `statSync` 一个 catch 全吞，ENOENT（没写盘，正常）和 EACCES（读不了）长得一模一样，宿主把文件名从 `session.v4.jsonl.zstd` 换成 v5 之后面板上也是一片「一切正常」。现在：**只有 `ENOENT` / `ENOTDIR`** 才用 `findFormatCandidate()`（`lib/health.js:110`，白名单 `/^session\.v(\d+)\.jsonl\.zstd$/`，排除当前版本、按版本升序取第一个）探「是不是换了格式」——有候选就报 `kind: 'unsupportedFormat'`（带实际文件名与期望名），没候选安静跳过；**其他错误码一律报 `kind: 'readError'`**，不再静默。诊断单列 `fileIssues` 字段（文件级，**不塞进帧级 `diagnostics`**），扫描时同时记 `scannedDirs` 当分母；面板 (`lib/client.js:601-603` 汇总行 + `:653-669` 橙色卡) 最多列 5 条、其余折叠成「…还有 N 条」。`listSessionFiles` 用 `Object.defineProperty` 挂非枚举的 `fileIssues`/`scannedDirs`，数组本身的排序、`slice`、长度语义一个没动，旧快照没有这个字段也不会炸。
+
+**验证。** 全量 `node --test test/*.test.mjs` → **274 / 274 全绿**（基线 250 → 0.3.5.5 期 250 → 本期新增 `test/fixes-20261129-0356-repeat.test.mjs` 4 例、`-health.test.mjs` 6 例、`-narrator.test.mjs` 14 例，合计 274）。三处改动各自做过故意改坏的变异验证：把 `?? 0` 改回 `?? 1` → ①那条必红；去掉 tiny 的 `bodyGuard` 条件 → ③必红；把 `ENOENT` 分支改回裸 `continue` → ④必红。均确认「测试真的会咬住」，改回后全绿。
+
+**已知边界。** `resolveNarrator` 拿不到工具清单时只能退到 `unknown`（退回纯文字），这对「宿主给了清单但清单形状变了」是保守的正确做法，但也意味着某天宿主真换了字段名时不会报错、只会静默降级成不点名 —— 判断依据是面板与测试都不会红，需要靠 `narratorTools` 别名手动补。
 
 ### 0.3.5.5（2026-11-28）容量上限从 200000 提到 1000000：实测证明原来拍错了
 
