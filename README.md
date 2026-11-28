@@ -8,8 +8,8 @@
 
 ## 装之前先评估
 
-1. **宿主兼容性。** 确认 DSH 提供 `llm/stream`、`agent/pre-step` 和 `agent/turn-stopping`。巡检还需要宿主的 Node.js 运行时支持 Zstd。安装后重启 DSH。
-2. **生成行为。** 思考语言守卫、每轮提示和严格模式默认开启，检测到英文思考时可能要求模型重新生成。复读拦截默认关闭，启用后也会检查正文，命中时可能截断输出。开启拦截并达到熔断交接条件时，默认会提示模型写 `memory/交接.md` 并调用 `mmy_new_chat`。只想拦截时，设 `repeatGuardHandoff: 0`。
+1. **宿主兼容性。** 确认 DSH 提供 `llm/stream`、`agent/pre-step` 和 `agent/turn-stopping`。巡检还需要宿主的 Node.js 运行时支持 Zstd。安装后需重启 DSH，重启会中断正在运行的任务，请安排在空闲时段。
+2. **生成行为。** 思考语言守卫、每轮提示和严格模式默认开启，检测到英文思考时可能要求模型重新生成。复读拦截默认关闭，启用后也会检查正文，命中时可能截断输出。开启拦截并达到熔断交接条件时，默认会提示模型写 `memory/交接.md` 并调用 `mmy_new_chat`；自动新建会话依赖宿主提供的这个工具，若它不可用请设 `repeatGuardHandoff: 0`。只想拦截时，也设 `repeatGuardHandoff: 0`。
 3. **后台行为。** 巡检默认每 5 分钟读取最近 3 天活跃的会话，每轮最多 60 个，并保存本地快照。调度器重试默认每 60 秒发一次驱动请求。介意读取会话日志，可先设 `sessionHealthEnabled: 0`。
 
 **播报可选。** 过程纪律提醒默认关闭。开启后，确认工具可用时才点名播报工具。工具缺失或清单不可读时，过程提醒使用文字。默认开启的每轮交流提示也只在确认工具可用时点名，并保留文字备选。
@@ -172,7 +172,7 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.5.7.tgz
 1. **提醒** —— 截断当前流，推一条带证据的续跑指令（证据 = 原文片段 + 次数）。
 2. **熔断** —— 同会话在窗口内被拦超过 `repeatGuardFuse` 次，进静默冷却 `repeatGuardCooldownMin` 分钟，冷却期只放行不打断。
 3. **恢复** —— 冷却后自动恢复 `repeatGuardMaxRecoveries` 次。
-4. **强制交接** —— 恢复后仍熔断，向模型发出写 `memory/交接.md` 并调用 `mmy_new_chat` 的交接指令（`repeatGuardHandoff: 0` 可关）。
+4. **强制交接** —— 恢复后仍熔断，向模型发出写 `memory/交接.md` 并调用 `mmy_new_chat` 的交接指令（`repeatGuardHandoff: 0` 可关）。自动新建会话依赖宿主提供 `mmy_new_chat`：该工具不可用时这步会失败，请关掉交接。
 
 冷却期还有放行预算 `repeatGuardCooldownMax`：同会话命中超过这么多次就截断终止本轮，不再无休止放行。
 
