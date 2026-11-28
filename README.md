@@ -1,156 +1,59 @@
 # dsh-mmy-knight
 
-**DSH 的「小伊的守护骑士」** —— 拦住模型复读打转、催它别闷头干活、盯住思考语言，顺手把调度器的投递失败捞回来。
+**小伊的守护骑士**是一个 DeepSeek Harness（DSH）插件，提供复读拦截、思考语言守卫、会话巡检和调度器重试，也可按需提醒模型汇报进度。
 
-> 名字来自 DSH 里的鲸鱼娘伊芙（Eve），插件本身叫「小伊的守护骑士」（设置页里就是这个分组名）。四个模块，各管一件事，默认配置装完即用。
+**版本 0.3.5.7** · **Node.js ≥ 22.15** · [MIT 许可](LICENSE)
 
-| | |
-| --- | --- |
-| **当前版本** | 0.3.5.7 |
-| **测试** | `npm test` 全绿（本机约 4 秒；例数看末行输出，随用例增长） |
-| **运行要求** | Node.js >= 22.15（用到 `zlib.zstdDecompressSync`） |
-| **许可** | MIT |
-
-## 目录
-
-- [它解决什么](#它解决什么)
-- [装之前先评估](#装之前先评估)
-- [30 秒上手](#30-秒上手)
-- [安装](#安装)
-- [配置](#配置)
-- [判据详解](#判据详解)
-- [故障排查](#故障排查)
-- [已知边界](#已知边界)
-- [开发](#开发)
-- [版本历史](#版本历史)
-
-## 它解决什么
-
-长任务里模型最容易出的四种毛病，它各有一个模块管：
-
-| 模块 | 挂在哪 | 干什么 |
-| --- | --- | --- |
-| **复读拦截** | `llm/stream` | 实时看思考段（可选正文）。发现碎嘴短句、整段重复、句子复读、原地打转、工具调用重复就打断，经 `agent/turn-stopping` 推一条**带证据**的续跑指令。连续熔断先静默冷却，再不行转强制交接 |
-| **过程纪律** | `agent/pre-step` | 连续 N 步「只调工具没出声」就注入一条提醒，催模型用 `mmy_say` 语音播报进度（默认关） |
-| **思考语言** | 每轮注入 + `llm/stream` | 每轮注入中文思考约束（另有交流习惯 / 行动锚 / 完整度 / 时区四条可分别开关）；流式检测思考段里的英文，strict 模式经 `agent/turn-stopping` 推「用中文重来」 |
-| **调度器重试** | 60 秒心跳 | `dsh-schedule` 在「到点任务全失败」后不再排下一次 timer，任务永久休眠；这里每 60 秒调一次 `requestDrive()` 让它重新扫描 |
-
-**边界很清楚**：它拦的是「明显在打转」，不是「写得不够好」。判据全部是启发式的，宁可漏判，也不误伤正常的长清单、代码块和引用。
+[安装前评估](#装之前先评估) · [安装](#安装) · [配置](#配置) · [判据详解](#判据详解) · [故障排查](#故障排查) · [已知边界](#已知边界) · [开发](#开发) · [版本历史](#版本历史)
 
 ## 装之前先评估
 
-> 这一节不是免责声明，是**核对清单**。看完点头不算数，要真去对。
+1. **宿主兼容性。** 确认 DSH 提供 `llm/stream`、`agent/pre-step` 和 `agent/turn-stopping`。巡检还需要宿主的 Node.js 运行时支持 Zstd。安装后重启 DSH。
+2. **生成行为。** 思考语言守卫、每轮提示和严格模式默认开启，检测到英文思考时可能要求模型重新生成。复读拦截默认关闭，启用后也会检查正文，命中时可能截断输出。开启拦截并达到熔断交接条件时，默认会提示模型写 `memory/交接.md` 并调用 `mmy_new_chat`。只想拦截时，设 `repeatGuardHandoff: 0`。
+3. **后台行为。** 巡检默认每 5 分钟读取最近 3 天活跃的会话，每轮最多 60 个，并保存本地快照。调度器重试默认每 60 秒发一次驱动请求。介意读取会话日志，可先设 `sessionHealthEnabled: 0`。
 
-安装前请核对以下三项。
+**播报可选。** 过程纪律提醒默认关闭。开启后，确认工具可用时才点名播报工具。工具缺失或清单不可读时，过程提醒使用文字。默认开启的每轮交流提示也只在确认工具可用时点名，并保留文字备选。
 
-1. **你的宿主有 `llm/stream` 和 `agent/pre-step` 钩子吗？** 没有的话，前三个模块基本不起作用。
-2. **Node 是 22.15 以上吗？** 巡检要用 `zlib.zstdDecompressSync`，低了直接报错。
-3. **你能改 `profiles/<你的 profile>/cordis.patch.yml` 并重启宿主吗？** 不重启等于没装。
-
-另外两条不属于「能不能装」，属于「要不要」：它**只读**扫你的会话日志（默认只看最近 3 天活跃的会话、每轮最多 60 个，已缓存的走增量解压，不外传不联网）；过程纪律默认关，开着会往会话里注入 user message。
-
-### 它会动什么
-
-| 环节 | 挂在哪 | 启用后会做什么 |
-| --- | --- | --- |
-| 复读拦截 | `llm/stream` | 实时看思考段（开了正文开关才看正文），命中就**截断你正在生成的输出**并附证据续跑 |
-| 过程纪律 | `agent/pre-step` | 连续 N 步只调工具没出声，就往会话里注入一条 user message 提醒 |
-| 思考语言 | 每轮注入 + `llm/stream` | 每轮在你消息末尾注入中文约束；strict 模式检测到英文思考会推「重来」 |
-| 会话巡检 | 后台定时器 | 每 5 分钟只读扫 `<DSH_HOME>/sessions`，在 worker 线程里解压 zstd |
-| 熔断交接 | 复读熔断时 | 连续熔断到最后，**写 `memory/交接.md` 并调新建会话工具**，把活交接出去 |
-
-前三条改的是模型行为，第四条读你的会话日志，第五条会动文件并开新会话。**重启后按配置启用各项功能，不需要额外交互。**
-
-### 装完什么开、什么关
-
-**复读拦截默认关闭**（`repeatGuardEnabled: 0`）；**思考语言守卫、会话健康巡检、调度器重试默认开启**；过程纪律默认关闭。
-
-**启用复读拦截后**，达到熔断交接条件时，插件会提示模型写交接文件并调用新建会话工具。只想拦截、不想交接，就设 `repeatGuardHandoff: 0`。
-
-**两个容易踩的坑：**
-
-- **总开关关着时没有任何拦截行为**——`llm/stream` 直接透传，检测都不跑，台账也不会新增命中。所以不能靠「先关着跑几天看命中率」来决定阈值；想试拦截就在测试 profile 里开，先关交接。
-- **「交接默认开」不代表它会自动写文件**——它挂在总开关下面，总开关装完是关的，这时它什么也不做。
-
-**仍拿不准时**，可先在测试 profile 按需启用，确认行为后再用于日常会话。
-
-完整的默认值与说明见[配置](#配置)。
-
-### 播报是可选的
-
-提醒文案里提到「出声播报」，指的是宿主提供的语音工具。**没有也能用**：插件按「本轮有没有播报工具」三态判断——确认有才点名，没有或拿不到清单就退成「用一句话写清进展」，不会教你调一个不存在的工具。
-
-### 别在高负载时段装
-
-装完要重启宿主，重启期间活会断。挑空闲时间。
-
-### 剩下的代价都写在「已知边界」
-
-判据全是启发式的，宁可漏判不误伤；代码块、未闭合围栏、ctime、坏帧诊断各自有明确边界。装之前把那节读完，比看这里有用。
-
-## 30 秒上手
-
-```bash
-# 1. 装（源码目录方式，最稳）
-cd dsh-mmy-knight
-dsh plugin --profile desktop add file:$(pwd)
-
-# 2. 重启 DSH
-
-# 3. 打开 设置 → 插件 → 小伊的守护骑士，四项总开关都在第一屏
-```
-
-装完**复读拦截总开关是关的**（`repeatGuardEnabled: 0`），**思考语言守卫、会话健康巡检、调度器重试默认就开**（各自的 `1`）。总开关关着时 `llm/stream` 直接透传、不产生任何新命中——想试拦截就在测试 profile 里打开总开关并先设 `repeatGuardHandoff: 0`，别指望「关着跑几天看台账」能看出阈值。
+拿不准时，可在测试 profile 按需启用。完整默认值与限制见[配置](#配置)和[已知边界](#已知边界)。
 
 ## 安装
 
-三种方式任选一种。
+以下命令以 `desktop` 为例，请使用实际运行 DSH 的 profile。
 
-**A. 从本仓库路径装（推荐，改代码即时生效）**
+### 从源码安装
 
-```bash
-dsh plugin --profile desktop add file:<本仓库的绝对路径>
-```
-
-**B. 从 GitHub 克隆后装**
+首次使用时克隆仓库。已有源码时，从仓库目录执行最后一行。
 
 ```bash
 git clone https://github.com/Yifumoe/dsh-mmy-knight.git
 cd dsh-mmy-knight
-dsh plugin --profile desktop add file:$(pwd)
+dsh plugin --profile desktop add "file:$(pwd)"
 ```
 
-**C. 打包成 tarball 分发**
+### 从 tarball 安装
+
+在源码目录打包，再将生成的文件交给对应 profile。示例文件名对应当前版本。
 
 ```bash
-npm pack                     # 产出 dsh-mmy-knight-<version>.tgz（version 见 package.json）
-dsh plugin --profile desktop add file:./dsh-mmy-knight-<version>.tgz
+npm pack
+dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.5.7.tgz
 ```
 
-### 装完怎么确认
+### 确认安装
 
-1. 设置页能看到「小伊的守护骑士」分组（插件 → 小伊的守护骑士）。
-2. 会话里连打十行「好。」，思考段会被截断并附上证据。
-3. 输入框右侧出现「健康」徽章 —— 说明会话巡检已经跑起来。
-
-一条命令版（端口在 `<DSH_HOME>/cache/dsh-port.txt`，或看 GUI 地址栏）：
-
-```bash
-curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
-```
-
-**开发时注意**：本插件用 `peerDependencies`，需要本地有 `deepseek-ai/dsh-llm`、`deepseek-ai/dsh-tools`、`deepseek-ai/schemastery`。可以把它们 junction 到 `node_modules/`（该目录已 gitignore），**别把依赖提交进仓库**。
+1. 重启 DSH，在「设置 → 插件」找到「小伊的守护骑士」。
+2. 确认巡检已开启，等待首次后台扫描，查看输入框旁的「健康」徽章或[巡检接口](#巡检接口)。
+3. 要验证复读拦截，可在测试 profile 显式开启 `repeatGuardEnabled`、关闭 `repeatGuardHandoff`，观察模型生成的内容和 `knight_repeat_stats`。总开关关闭时，流式拦截不会产生新的命中。
 
 ## 配置
 
-全部字段都有默认值，装完即用。改设置页，或写进 `cordis.patch.yml`：
+可在设置页修改，也可写进 `cordis.patch.yml`。以下示例仅开启复读拦截，并显式关掉熔断交接。
 
 ```yaml
 - id: dsh-mmy-knight
   config:
     repeatGuardEnabled: 1
-    repeatGuardEchoMin: 2
-    scheduleRetryIntervalSec: 60
+    repeatGuardHandoff: 0
 ```
 
 ### 复读拦截
@@ -175,7 +78,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 | `repeatGuardFuseWindow` | 15 | 熔断统计窗口（分钟） |
 | `repeatGuardCooldownMin` | 10 | 熔断后静默冷却（分钟） |
 | `repeatGuardMaxRecoveries` | 1 | 熔断后自动恢复几次 |
-| `repeatGuardHandoff` | 1 | 恢复后仍熔断就强制交接（开了会新建会话） |
+| `repeatGuardHandoff` | 1 | 恢复后仍熔断时提示模型写交接文件并调用新建会话工具 |
 | `repeatGuardCooldownMax` | 8 | 冷却期放行预算：同会话命中超过这么多次就截断终止本轮（0 = 不限） |
 | `repeatGuardFold` | 0 | 退化步折叠（默认关，见[已知边界](#已知边界)） |
 | `repeatGuardFoldDryRun` | 1 | 折叠先只观察 |
@@ -187,9 +90,9 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `progressNudgeSteps` | 0 | 连续几步「只调工具、没出声（正文或 `mmy_say`）」就催一次语音播报 |
+| `progressNudgeSteps` | 0 | 连续几步只调工具、没有文字或播报时提醒一次 |
 
-话术池 10 条随机挑，避免连续重复；每条以「（过程纪律提醒）」开头、以「不要复述本句。」结尾，防止被复读判据当成正文复读。2026-11-11 起改为「用 `mmy_say` 语音播报进展，不必写正文」，沉默判据也认语音调用。
+提醒会按本轮的工具清单选择话术。确认有可用播报工具时才点名，工具缺失或清单不可读时改用文字。文字回复和可识别的播报调用都计作已汇报。
 
 2026-11-17 起，每轮的多条重申（思考语言 / 时区 / 交流习惯 / 行动锚 / 完整度）由多条 user message 合并成一条注入：内容不变、条数减少，省掉每轮重复的框架开销。
 
@@ -198,7 +101,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `thinkingLangGuard` | 1 | 思考语言守卫（每轮注入中文约束 + 检测英文思考） |
-| `thinkingLangStyle` | 1 | 每轮注入交流习惯三条（语音播报 / 表情包 / 重启方式）；与语言约束分开，不想被提醒就关这个 |
+| `thinkingLangStyle` | 1 | 控制每轮交流提示（含播报与文字备选）；关闭此项可单独去掉交流提示 |
 | `thinkingLangStrict` | 1 | 检测到英文思考就强制中文重来（会多花一次生成） |
 | `timeZoneHint` | 1 | 每轮注入时区基准：固定 UTC+8 / Asia/Shanghai + 注入时刻的当前时间 |
 | `actionAnchor` | 1 | 每轮注入行动锚：一步只做一件事、调用工具前不加引导句、不原地复述；与语言约束分开开关 |
@@ -215,8 +118,8 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 所以调用返回不代表任务已执行成功；任务结果与内部异步错误以宿主调度日志为准。
 实测（2026-11-29，临时 `DSH_HOME` + `dsh-base`/`dsh-web-app` 隔离实例，报告见 `.cache/probe-requestdrive.md`）：
 ①方法确为函数，但**在插件 `apply` 那一刻 `ctx.root.get('schedule')` 还是 `undefined`**，服务是之后才挂到根域的——所以每次都现取是必需的，不是保守写法；
-②返回 `undefined`，不可 `await`；
-③同一 tick 连调三次是幂等的（`runtime.running` 只从 `undefined` 变 `object` 一次，1.2 秒后回落），不会「调 N 次扫 N 遍」。
+②返回 `undefined`，等待其返回值无法得知任务结果；
+③隔离环境中同一 tick 连调三次，`runtime.running` 只进入运行态一次，约 1.2 秒后回落。
 
 ### 会话健康
 
@@ -246,9 +149,9 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 ## 判据详解
 
-### 复读拦截：什么算复读
+### 复读拦截判据
 
-九条判据，命中任意一条就打断：
+启用复读拦截后，下列判据用于识别重复。是否截断取决于当前通道、去重和熔断状态。
 
 | 判据 | 触发条件 |
 | --- | --- |
@@ -269,7 +172,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 1. **提醒** —— 截断当前流，推一条带证据的续跑指令（证据 = 原文片段 + 次数）。
 2. **熔断** —— 同会话在窗口内被拦超过 `repeatGuardFuse` 次，进静默冷却 `repeatGuardCooldownMin` 分钟，冷却期只放行不打断。
 3. **恢复** —— 冷却后自动恢复 `repeatGuardMaxRecoveries` 次。
-4. **强制交接** —— 恢复后仍熔断，写 `memory/交接.md` 并调 `mmy_new_chat` 新建会话（`repeatGuardHandoff: 0` 可关）。
+4. **强制交接** —— 恢复后仍熔断，向模型发出写 `memory/交接.md` 并调用 `mmy_new_chat` 的交接指令（`repeatGuardHandoff: 0` 可关）。
 
 冷却期还有放行预算 `repeatGuardCooldownMax`：同会话命中超过这么多次就截断终止本轮，不再无休止放行。
 
@@ -285,9 +188,9 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 ### 过程纪律
 
-挂在 `agent/pre-step`：连续 `progressNudgeSteps` 步既没有正文、也没有 `mmy_say` 调用，就注入一条提醒。默认关，因为它注入的是 user message，模型可能把它当正文引用，然后被复读判据当成复读截断（2026-11-09 实测注入 546 次把输出切碎）。
+挂在 `agent/pre-step`。连续 `progressNudgeSteps` 步只有工具调用、没有文字或可识别的播报时，就注入一条提醒。默认关，因为它注入的是 user message，模型可能把它当正文引用，然后被复读判据当成复读截断（2026-11-09 实测注入 546 次把输出切碎）。
 
-### 会话健康：怎么读那个徽章
+### 会话健康徽章
 
 宿主侧零 token 读会话事件流（后台增量扫描，跑在 `worker_threads` 里），按轮统计 reasoning 里的短行占比与分句重复率。
 
@@ -314,7 +217,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 分句去重率参考：正常 ≥0.90、0.78–0.88 轻度、0.54–0.71 明显退化。
 
-### 台账口径：十二档
+### 台账分类
 
 复读台账的分类只有一份实现：`lib/repeat.js` 的 `classifyRepeatRow()` / `tallyRepeatRows()`，健康面板（`readGuardHits`）与 `knight_repeat_stats` 共用。2026-11-27 之前两边各写一套 if，同一条 `tool:'fused'` 记录面板报「工具提醒被抑制」、统计工具报「熔断截断」，数字对不上。
 
@@ -345,39 +248,45 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 ## 故障排查
 
-**装了但设置页看不到**
+### 看不到插件设置
+
 - 确认 profile 对：`dsh plugin --profile desktop list`
 - 看 `<cacheDir>/mmy-knight.log` 有没有 loading 记录，语法错会在这里报
 
-**复读拦截不生效**
+### 复读拦截未生效
+
 - `repeatGuardEnabled` 默认是 **0**，要去设置页打开
 - 思考段不足 600 字不做整段判据，短思考里的「写。」本来就不拦
-- 看 `repeat-guard.jsonl` 最后几行：有记录说明拦了（被冷却 / 去重挡掉也会记）
+- 用 `knight_repeat_stats` 查看截断、放行和冷却等分类，或检查 `repeat-guard.jsonl`
 
-**健康徽章一直空 / 显示「正在后台扫描」**
-- 首次启动要扫全盘：本机 60 个会话约 16 秒，跑在工作线程里，界面不卡但暂时没数
+### 健康徽章暂无数据
+
+- 首次扫描由工作线程读取符合时间范围的会话，最多 60 个。扫描完成后才会发布快照
 - 之后每 5 分钟一次增量；`knight-health-tick.log` 末尾有没有新行能确认定时器活着
-- 徽章显示「数据可能不是最新」= 快照过期，后台正在刷新
+- 快照过期时检查后台刷新状态。出现「巡检暂不可用」时，看接口的 `rootState` 和 `fileIssues`
 
-**数字比预期少**
+### 台账数字偏少
+
 - `knight_repeat_stats` 默认按天过滤，无时间戳的行不计入
 - 单卷超过 2 MiB 时是截尾统计，文案里有标注
 
-**线程一直失败**
+### 巡检线程持续失败
+
 - `debug.refresh.worker` 里有 `failures` / `lastError` / `nextAttemptAt`
 - 退避 30 秒起、每次翻倍、封顶 10 分钟；GET 轮询不消耗退避，扫描成功即重置
 - 持续失败时保留上一份快照（`degraded`），**不会自动退回同步扫盘** —— 那会把主线程卡十几秒
 
-**改配置不生效**
+### 修改配置后未生效
+
 - `sessionHealthMinutes` 一类装配期读取的字段，**要重载插件**
 - 其他字段下一轮就生效
 
 ## 已知边界
 
-- 判据全是启发式的：**宁可漏判，不误伤**清单与代码块
+- 判据是启发式的。长清单、代码块和正常重复内容仍可能误判，建议用自己的会话样本验证。
 - 句子复读看「窗口内同一句次数 + 去重率」：4 种说法循环时窗口 40 句里每种 10 次，稳过门槛；正常长文本同一句偶尔出现 5 次不会被误伤
 - **思考段 600 字门槛**：短思考里的口癖不拦（正文通道不受限）
-- 熔断后强制交接**默认开**：它会写 `memory/交接.md` 并调 `mmy_new_chat`，不想要就设 `repeatGuardHandoff: 0`
+- 开启复读拦截后，连续熔断达到条件会提示模型交接。交接依赖宿主提供的工具，可用 `repeatGuardHandoff: 0` 关闭。
 - **过程纪律默认关**：注入成 user message 会被模型当正文引用，nudge 判据再把它当复读截断，形成死循环
 - **几何扩步的代价**：检查点稀疏，短暂混进思考的英文（几百字就被中文盖回去）可能漏报；换回来的是守卫不再阻塞长思考流
 - **中途转英文检出更晚**：`classifyThinking` 用全文比例判据（`cjk/chars < 0.05`），中段写英文再切回中文时英文被后文稀释，理论上限约等于「前缀中文长度 / 0.05」。已用测试锁住当前行为（`test/find-behavior.test.mjs`），没有改语义
@@ -393,6 +302,8 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 ## 开发
 
+测试依赖 `@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools` 和 `@deepseek-ai/schemastery`。可将本地 DSH 依赖链接到 `node_modules/`。
+
 ```bash
 npm test            # 全绿，本机 3–20 秒（例数打印在末行，以实测为准）
 node --check lib/index.js
@@ -404,22 +315,39 @@ node --check lib/index.js
 
 **测试不读真实环境**：一律 `fs.mkdtempSync` 临时目录 + 自造 zstd 夹具。读真实 `~/.dsh` 的用例会随本机会话增长而随机变红（实测连跑三次 `164/163/162`，红的个数每次都不同）。
 
-**诊断字段**：`GET /api/mmy-knight/session-health?debug=1` 返回
+### 巡检接口
+
+| 请求 | 返回 |
+| --- | --- |
+| `GET /api/mmy-knight/session-health` | 会话列表、汇总、快照时间和诊断字段 |
+| `GET /api/mmy-knight/session-health?sessionId=<会话ID>` | 指定会话及 `missing` 原因（若有） |
+
+两条路径都返回 `rootState`。`ok` 表示根目录可读，`empty` 表示根目录尚未建立或为空，`sessionRootUnreadable` 表示读取失败。首次扫描尚未返回时可能为 `null`。读取失败时，`fileIssues` 会带上原因，`at` 保留上一次有效快照的时间（从未成功时为 0）。
+
+调试字段
 
 - `debug.lastScan` = `{generation, scanId, via, at, tookMs, scanned, changed, ok}` —— `via` 是 `async`（工作线程）或 `sync`（兜底），`generation` 每实例不同，用来分辨「重启了」还是「定时器没跑」
 - `debug.refresh` = `{inflight, coalesced, count, last, disposed, worker}`
 - `debug.backend` = `{requests, background, coalesced, sync, refreshing}`
 
-**诊断行与帧级账**（0.3.5.2 起；同步与工作线程两条路径都带，随快照写进 `.cache/knight-health.json`）：
+<details>
+<summary>帧级诊断与增量扫描字段</summary>
+
+同步与工作线程的帧级诊断都随快照写入 `<cacheDir>/knight-health.json`。
 
 - `diagnostics[]` —— 每个「尾巴有半帧 / 中间有坏帧 / 一帧都解不出」的会话一行：`id`、`ws`、`state`、`reasonCode`、`skippedFrames` / `decodedFrames`（累计）、`framesDecoded` / `framesSkipped`（**本轮**实际解压 / 跳过帧数）、`tailOffset` / `tailBytes` / `tailRounds`（尾巴连续未补齐的轮数，只作参考，判停不看它）、`tailFirstSeenAt` / `tailKey` / `tailAgeMs` / `tailStallMs` / `tailProgressAt` / `tailProgressMs` / `tailLen`（判停与进展记账，见下一节）、`rowState`（行标记与诊断同源，免得诊断说坏、行还标半帧）。
 - `frames[]` —— 本轮逐文件的帧级账，与会话行分开记：`{id, ws, framesDecoded, framesSkipped, decodedTotal, skippedTotal}`。**判据在 `framesDecoded`**：纯追加一帧必须恰好 1，文件没动必须恰好 0；累计值分不清「只扫了一个文件」和「从头重解了一遍」，所以抓「偷偷全量重扫」只看本轮值。读不了盘的那一轮不进 `frames`（没真解压，不冒充「解过 0 帧」），一帧都没解出来的坏文件照进。
 - 尾停记账：`tailKey` = `ino + ':' + tailOffset`（文件身份 + 尾偏移的绑定键）、`tailFirstSeenAt` = 这个键首次出现的毫秒时间戳（键一变就重记）、`tailAgeMs` = 首见至今的毫秒数、`tailStallMs` = 观察窗（= 装配时的实际巡检周期）、`tailLen` = 尾巴上那截字节数、`tailProgressAt` / `tailProgressMs` = 最后一次**有进展**的时刻与距今毫秒数。
 - 判停看的是**进展**，不是键变没变：尾偏移没动，但尾巴还在变长（`tailLen` 比上一轮大）或本轮解出了新帧，都算有进展——`tailProgressAt` 重置，计时归零。这三项（尾偏移 / 尾巴字节数 / 本轮新解帧数）**同时不动**才开始累计观察窗。所以长文件末尾半帧边写边涨时不会再被误判停住，改报 `tail_progressing`；真停住（一字节不加）才会熬到 `tail_stalled`。`progressing` / `stalled` 是上层观察结论，只出现在 `reasonCode` 里；`diag.state` 仍只描述解码器看到的事实。
 
-上面 `debug.lastScan` / `debug.refresh` / `debug.backend` 三组故意**不放快照顶层**：`/session-health` 有「列表」和「按 sessionId 查」两条路径，顶层加字段会让两者不一致。（`diagnostics` / `frames` 是扫描结果本身，两条路径读同一份快照，所以留在顶层。）
+列表接口在快照顶层返回 `diagnostics` 和 `frames`。
+
+</details>
 
 ## 版本历史
+
+<details>
+<summary>查看版本历史和实现复盘</summary>
 
 ### 0.3.5.7（2026-11-29）Codex 复查 0.3.5.6 抓到的三处漏
 
@@ -606,6 +534,8 @@ Codex 复核留下的四条，全在 `lib/health.js`。
 2. **流式守卫先截尾窗再剥代码**：`analyzeRepeat` 只看 6000 字尾窗，但每个 chunk 都把全文送进 `stripCode()`，围栏配对要扫全文。新增 `stripCodeTail()`：先截 18000 字尾窗、切点对齐行首、落在围栏内前移到围栏行首、剥完不足 6000 字窗口翻倍（最多 8 轮）。**每 chunk 扫描量从 O(n) 变成 O(18000) 常数**，等价性由 200 组 fuzz 守住。
 3. **台账读取纳入轮转卷、两个入口共用一份实现**：原来轮转后只看得到新卷（实测轮转前 26000 行滚走，旧口径只剩 9000 条，新口径 35000 条）。
 4. **巡检移出 HTTP 请求路径**：旧实现在请求里同步 `engine.scan()`（冷启动 6.3 s）。现在请求只读内存快照，过期就排后台刷新；返回体新增 `pending / stale / scanning / syncScanned`，前端从 `setInterval` 改自调度 `setTimeout`（pending 3 秒、失败 5 秒、有快照 60 秒）。
+
+</details>
 
 ## License
 
