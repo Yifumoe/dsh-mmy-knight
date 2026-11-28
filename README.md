@@ -159,6 +159,13 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 | `scheduleRetryEnabled` | 1 | 总开关 |
 | `scheduleRetryIntervalSec` | 60 | 心跳间隔（秒，最小 5） |
 
+这个钩子**只发出驱动请求，不等待也不消费结果**：`requestDrive()` 在当前宿主返回 `undefined`（不是 thenable），
+所以调用返回不代表任务已执行成功；任务结果与内部异步错误以宿主调度日志为准。
+实测（2026-11-29，临时 `DSH_HOME` + `dsh-base`/`dsh-web-app` 隔离实例，报告见 `.cache/probe-requestdrive.md`）：
+①方法确为函数，但**在插件 `apply` 那一刻 `ctx.root.get('schedule')` 还是 `undefined`**，服务是之后才挂到根域的——所以每次都现取是必需的，不是保守写法；
+②返回 `undefined`，不可 `await`；
+③同一 tick 连调三次是幂等的（`runtime.running` 只从 `undefined` 变 `object` 一次，1.2 秒后回落），不会「调 N 次扫 N 遍」。
+
 ### 会话健康
 
 | 字段 | 默认 | 说明 |
@@ -327,7 +334,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 - **ctimeMs 的边界**（它补的是「同 inode + 同 size + mtime 被精确恢复」的覆写缺口，实测这种覆写后 ctimeMs 仍前进约 60ms，见 `.cache/probe-ctime.md`）：①有提权能力的备份/同步工具理论上可连 ctime 一起伪造，本机无法验证，**未量化**；②FAT32 等文件系统上 ctime 精度可能降到 2 秒，等于只能抓到间隔 >2 秒的覆写；③复制/移动会产生新 inode，走 `ino` 判据，不依赖 ctime。旧状态没有 ctimeMs（升级后首轮）时该字段不参与比较，避免把一切判成「变了」而全量重解。
 - `crc32` 是完整性校验不是密码学签名：挡的是日志轮转、外部改写这类正常场景，挡不了故意凑巧碰撞
 - **折叠默认关**：开启前要先在真实宿主上验成对 tool-call/tool-result 跨度遮蔽、上下文可见性、重载重扫三个场景
-- 调度器重试依赖 `ctx.root.get('schedule')`；宿主没有 schedule 服务时静默跳过
+- 调度器重试依赖 `ctx.root.get('schedule')`；宿主没有 schedule 服务时静默跳过。它只发驱动请求，**同步 throw 会被接住并限流记录，但 `requestDrive` 内部的异步异常调用方收不到**（没有 promise、没有回调），只能看宿主自己的调度日志——这不是本插件能补的层级
 - 健康面板数据来自后台快照：`pending / stale` 时比真实情况旧几秒到几分钟，别当实时接口
 - **`lib/index.js:72` 的可选链守卫无需改动**：`typeof ctx?.tools?.register !== 'function'` 只是能力探测、本身不抛；`ctx.tools` 的可用性由同文件 `export const inject = ['tools']` 保证（可选链挡不住 cordis 的 Proxy，所以用 inject 声明而不是靠可选链兜底），真正的 `register` 调用另在 `try` 里。审计 C8 的「守卫写在 try 外」不构成缺陷
 - **坏帧诊断只救「还读得到」的文件**：整个文件 open/read 失败（权限、文件变成目录、盘掉了）只能进 `failed` 摘要；该会话若之前有统计行会标 `stale` 保留旧数字，但那之后的新轮次一概看不到
