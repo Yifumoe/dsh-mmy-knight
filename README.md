@@ -6,7 +6,7 @@
 
 | | |
 | --- | --- |
-| **当前版本** | 0.3.5.2 |
+| **当前版本** | 0.3.5.3 |
 | **测试** | `npm test` 全绿（本机约 4 秒；例数看末行输出，随用例增长） |
 | **运行要求** | Node.js >= 22.15（用到 `zlib.zstdDecompressSync`） |
 | **许可** | MIT |
@@ -354,14 +354,28 @@ node --check lib/index.js
 
 **诊断行与帧级账**（0.3.5.2 起；同步与工作线程两条路径都带，随快照写进 `.cache/knight-health.json`）：
 
-- `diagnostics[]` —— 每个「尾巴有半帧 / 中间有坏帧 / 一帧都解不出」的会话一行：`id`、`ws`、`state`、`reasonCode`、`skippedFrames` / `decodedFrames`（累计）、`framesDecoded` / `framesSkipped`（**本轮**实际解压 / 跳过帧数）、`tailOffset` / `tailBytes` / `tailRounds`（尾巴连续未补齐的轮数，只作参考，判停不看它）、`tailFirstSeenAt` / `tailKey` / `tailAgeMs` / `tailStallMs`（判停四件套，见下一节）、`rowState`（行标记与诊断同源，免得诊断说坏、行还标半帧）。
+- `diagnostics[]` —— 每个「尾巴有半帧 / 中间有坏帧 / 一帧都解不出」的会话一行：`id`、`ws`、`state`、`reasonCode`、`skippedFrames` / `decodedFrames`（累计）、`framesDecoded` / `framesSkipped`（**本轮**实际解压 / 跳过帧数）、`tailOffset` / `tailBytes` / `tailRounds`（尾巴连续未补齐的轮数，只作参考，判停不看它）、`tailFirstSeenAt` / `tailKey` / `tailAgeMs` / `tailStallMs` / `tailProgressAt` / `tailProgressMs` / `tailLen`（判停与进展记账，见下一节）、`rowState`（行标记与诊断同源，免得诊断说坏、行还标半帧）。
 - `frames[]` —— 本轮逐文件的帧级账，与会话行分开记：`{id, ws, framesDecoded, framesSkipped, decodedTotal, skippedTotal}`。**判据在 `framesDecoded`**：纯追加一帧必须恰好 1，文件没动必须恰好 0；累计值分不清「只扫了一个文件」和「从头重解了一遍」，所以抓「偷偷全量重扫」只看本轮值。读不了盘的那一轮不进 `frames`（没真解压，不冒充「解过 0 帧」），一帧都没解出来的坏文件照进。
-- 尾停四件套：`tailKey` = `ino + ':' + tailOffset`（文件身份 + 尾偏移的绑定键）、`tailFirstSeenAt` = 这个键首次出现的毫秒时间戳（键一变就重记）、`tailAgeMs` = 首见至今的毫秒数、`tailStallMs` = 观察窗（= 装配时的实际巡检周期）。
+- 尾停记账：`tailKey` = `ino + ':' + tailOffset`（文件身份 + 尾偏移的绑定键）、`tailFirstSeenAt` = 这个键首次出现的毫秒时间戳（键一变就重记）、`tailAgeMs` = 首见至今的毫秒数、`tailStallMs` = 观察窗（= 装配时的实际巡检周期）、`tailLen` = 尾巴上那截字节数、`tailProgressAt` / `tailProgressMs` = 最后一次**有进展**的时刻与距今毫秒数。
+- 判停看的是**进展**，不是键变没变：尾偏移没动，但尾巴还在变长（`tailLen` 比上一轮大）或本轮解出了新帧，都算有进展——`tailProgressAt` 重置，计时归零。这三项（尾偏移 / 尾巴字节数 / 本轮新解帧数）**同时不动**才开始累计观察窗。所以长文件末尾半帧边写边涨时不会再被误判停住，改报 `tail_progressing`；真停住（一字节不加）才会熬到 `tail_stalled`。`progressing` / `stalled` 是上层观察结论，只出现在 `reasonCode` 里；`diag.state` 仍只描述解码器看到的事实。
 
 上面 `debug.lastScan` / `debug.refresh` / `debug.backend` 三组故意**不放快照顶层**：`/session-health` 有「列表」和「按 sessionId 查」两条路径，顶层加字段会让两者不一致。（`diagnostics` / `frames` 是扫描结果本身，两条路径读同一份快照，所以留在顶层。）
 
 ## 版本历史
 
+### 0.3.5.3（2026-11-28）四条复核修复：卸载闸 / 尾停误报 / 无魔数 / 缓存有界
+
+Codex 复核留下的四条，全在 `lib/health.js`。
+
+**卸载闸补全。** 以前 `engine.dispose` 只挂在 `httpCtx.effect` 里，宿主没有 webServer 那一路就永不调用；而 `dispose` 本身只置 `disposed = true`，在途那轮扫描照样写盘。现在插件级 `ctx.effect` 的清理函数里补 `engine.dispose?.()`；`scan()` / `scanAsync()` 在 `lastResult = result` 之前各判一次 `disposed`，命中直接返回 `{cancelled: true}`、不写状态文件；`runRefresh` 在 `await doScanAsync()` 之后复查一次（挡测试注入的替身）。
+
+**尾停不再误报。** 旧判据只看 `tailKey = ino + ':' + tailOffset`：长文件末尾半帧「在长但没补齐」时偏移不动、键不变，熬满观察窗就误报 `tail_stalled`。现在三项同时不动才判停——尾偏移没变、尾部字节数没增（`diag.tailLen`）、本轮新增可解帧为 0；任一有进展就把 `tailFirstSeenAt` 与新增的 `tailProgressAt` 一起重置。`reasonCode` 分 `tail_progressing` / `tail_stalled` 两档，`diag.state` 仍只描述解码器看到的事实。
+
+**无魔数文件不再静默消失。** 非空、整段没有魔数、也不是 1~3 字节魔数前缀的文件，以前 `diag.state` 停在 `ok`，会话照进 `sessions`，`diagnostics` 与 `failed` 都没有。现在新增解码状态 `noFrames`，上层无可用数据时直接判 `corrupt` 进诊断、不等观察窗。空文件（0 字节）仍是 `ok`，真魔数前缀仍是 `incompleteTail`。
+
+**缓存有界保留。** `files` Map 以前只增不减。现在不每轮淘汰（会丢增量状态、下轮全量重解），改为记 `lastSeenRound`、保留 `CACHE_KEEP_ROUNDS = 20` 轮，入选时先校 ino、不符整项丢；另设 `CACHE_MAX_ENTRIES = 1000` 与估算容量 `CACHE_MAX_UNITS = 200_000` 的绝对上限，超限按 `lastSeenRound` 升序淘汰最久没入选的。容量由 `cacheCost()` 按 `turns.size` 与各轮 `cnt.size` 逐项累加——单会话缓存随轮数线性长，不按条目数×常数估。
+
+面板口径同步：`lib/client.js` 的汇总行与行徽章原先把「不是 `incompleteTail`」一律算坏帧，新的 `tail_progressing` 会被标橙；现在两者都按灰「半帧」，其余才算坏帧。
 ### 0.3.5.1（2026-11-28）坏帧不再被静默吞掉
 
 以前 `decodeFrames` 遇到解不开的帧就跳过去，末帧坏了就停在原地：扫描层拿到的永远是「两轮、一切正常」。中间坏一帧、尾巴只写了一半、整个文件读不了，面板上全是绿的。
@@ -371,12 +385,14 @@ node --check lib/index.js
 | 档位 | 含义 | 怎么处理 |
 | --- | --- | --- |
 | `incompleteTail` | 尾部只有不完整的一帧（正在写 / 追加中途） | 停在该帧起点，下一轮补齐能接着解；**不算坏**。首见那一轮 `tailAgeMs` 为 0，天然判不了停 |
-| `tail_stalled` | 同一「文件身份 + 尾偏移」熬满一个巡检周期（默认 300 秒）还没补齐 | 半帧升级为坏尾，偏移仍保留；判停依据自己出证（`tailKey` / `tailAgeMs` / `tailStallMs`） |
+| `tail_progressing` | 尾部半帧还没补齐，但**还在长**（`tailLen` 变大）或本轮解出了新帧 | 算进行中，不判停；`tailProgressAt` 随进展重置，`tailProgressMs` 归零 |
+| `tail_stalled` | 尾偏移、尾巴字节数、本轮新解帧数三项**同时不动**，熬满一个巡检周期（默认 300 秒）还没补齐 | 半帧升级为坏尾，偏移仍保留；判停依据自己出证（`tailKey` / `tailFirstSeenAt` / `tailProgressMs` / `tailStallMs`） |
 | `partial` | 中间有帧解不开，但后面确实解出过有效帧 | 好帧全部留下，坏帧计 `skippedFrames` |
-| `corrupt` | 一帧都解不出来，且前缀里没有任何可用数据（尾巴熬满观察窗仍不补齐，或坏帧之后再没解出过好帧） | 该会话不产出统计行 |
+| `noFrames` | 非空文件里**一帧魔数都没有**、也不是 1~3 字节的魔数前缀（长的像别的格式、或整段乱码） | 当场按 `corrupt` 进诊断，不等观察窗；空文件（0 字节，新建会话还没写）仍算 `ok`，真魔数前缀仍算 `incompleteTail` |
+| `corrupt` | 一帧都解不出来，且前缀里没有任何可用数据（尾巴熬满观察窗仍不补齐，坏帧之后再没解出过好帧，或整段没有魔数） | 该会话不产出统计行 |
 | `unreadable` | open/read 等 I/O 失败 | 进失败摘要；有旧行就标 `stale` 保留 |
 
-判定顺序的关键一条：**单次解码不敢定罪，也不数「第几轮」**。现在按**首见时间**判停：给每个尾巴绑一个键 `tailKey = ino + ':' + tailOffset`（文件身份 + 尾偏移），`tailFirstSeenAt` 记这个键第一次出现的时刻，键一换（文件被替换、或尾巴往前走了）就立即重记。只有 `tailAgeMs = now - tailFirstSeenAt` 熬满 `tailStallMs`（= 一个实际巡检周期 `healthIntervalMs(cfg)`，默认 300 秒，即 `sessionHealthMinutes` 缺省 5 分钟）才允许判停；没熬满一律留在 `incompleteTail`。所以「启动扫一次 + 10 秒后补扫」这两轮隔得太短，**不再够格定罪**——按轮数判会在重启后当场误判。熬满后还要看前缀有没有可用数据（`turns > 0` 或 `decodedTotal > 0`）：有才升 `tail_stalled`，没有就是 `corrupt`；中间帧全坏、后面再没解出过好帧的，不等观察窗就按 `corrupt` 处理。`decodeFrames` 只报事实（半帧 / 坏帧 / 读不了），分档与判停都在上层 `scanSessions` 做；首见时间不跨重启持久化（`files` 活在实例内），升级前的老状态没有 `tailKey` / `tailFirstSeenAt`，会补记一次并写回，否则永远累不满观察窗。
+判定顺序的关键一条：**单次解码不敢定罪，也不数「第几轮」**。现在按**首见时间 + 进展**判停：给每个尾巴绑一个键 `tailKey = ino + ':' + tailOffset`（文件身份 + 尾偏移），`tailFirstSeenAt` 记这个键第一次出现的时刻，键一换（文件被替换、或尾巴往前走了）就立即重记；键没换但尾巴变长或本轮解出新帧，同样把 `tailProgressAt` 与首见时间一起重记。只有 `progressAgeMs = now - (tailProgressAt || tailFirstSeenAt)` 熬满 `tailStallMs`（= 一个实际巡检周期 `healthIntervalMs(cfg)`，默认 300 秒，即 `sessionHealthMinutes` 缺省 5 分钟）才允许判停；没熬满一律留在 `incompleteTail`。所以「启动扫一次 + 10 秒后补扫」这两轮隔得太短，**不再够格定罪**——按轮数判会在重启后当场误判。熬满后还要看前缀有没有可用数据（`turns > 0` 或 `decodedTotal > 0`）：有才升 `tail_stalled`，没有就是 `corrupt`；中间帧全坏、后面再没解出过好帧的，不等观察窗就按 `corrupt` 处理。`decodeFrames` 只报事实（半帧 / 坏帧 / 读不了），分档与判停都在上层 `scanSessions` 做；首见时间不跨重启持久化（`files` 活在实例内），升级前的老状态没有 `tailKey` / `tailFirstSeenAt`，会补记一次并写回，否则永远累不满观察窗。
 
 面板三处都能看到：汇总行「坏帧 N / 半帧 N / 读不了 N」，会话列表每行一个灰「半帧」或橙「坏帧」小标，徽章提示里也有一句。坏帧是文件层面的问题，不混进健康档位和复读命中数。
 
