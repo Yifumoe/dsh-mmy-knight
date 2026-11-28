@@ -7,7 +7,7 @@
 | | |
 | --- | --- |
 | **当前版本** | 0.3.5.1 |
-| **测试** | 195 例，全绿（本机约 2.5 秒） |
+| **测试** | `npm test` 全绿（本机约 4 秒；例数看末行输出，随用例增长） |
 | **运行要求** | Node.js >= 22.15（用到 `zlib.zstdDecompressSync`） |
 | **许可** | MIT |
 
@@ -31,7 +31,7 @@
 | --- | --- | --- |
 | **复读拦截** | `llm/stream` | 实时看思考段（可选正文）。发现碎嘴短句、整段重复、句子复读、原地打转、工具调用重复就打断，经 `agent/turn-stopping` 推一条**带证据**的续跑指令。连续熔断先静默冷却，再不行转强制交接 |
 | **过程纪律** | `agent/pre-step` | 连续 N 步「只调工具没出声」就注入一条提醒，催模型用 `mmy_say` 语音播报进度（默认关） |
-| **思考语言** | 每轮注入 + `llm/stream` | 每轮注入中文思考约束；流式检测思考段里的英文，strict 模式经 `agent/turn-stopping` 推「用中文重来」 |
+| **思考语言** | 每轮注入 + `llm/stream` | 每轮注入中文思考约束（另有交流习惯 / 行动锚 / 完整度 / 时区四条可分别开关）；流式检测思考段里的英文，strict 模式经 `agent/turn-stopping` 推「用中文重来」 |
 | **调度器重试** | 60 秒心跳 | `dsh-schedule` 在「到点任务全失败」后不再排下一次 timer，任务永久休眠；这里每 60 秒调一次 `requestDrive()` 让它重新扫描 |
 
 **边界很清楚**：它拦的是「明显在打转」，不是「写得不够好」。判据全部是启发式的，宁可漏判，也不误伤正常的长清单、代码块和引用。
@@ -48,7 +48,7 @@ dsh plugin --profile desktop add file:$(pwd)
 # 3. 打开 设置 → 插件 → 小伊的守护骑士，四项总开关都在第一屏
 ```
 
-装完默认只有**思考语言守卫**是开的。复读拦截建议先观察一两天：保持 `repeatGuardFold` 为 0 跑一阵，用 `knight_repeat_stats` 看它到底命中了几次、命中的是什么，再决定要不要收紧阈值。
+装完**复读拦截总开关是关的**（`repeatGuardEnabled: 0`），**思考语言守卫、会话健康巡检、调度器重试默认就开**（各自的 `1`）。复读拦截建议先观察一两天：保持 `repeatGuardFold` 为 0 跑一阵，用 `knight_repeat_stats` 看它到底命中了几次、命中的是什么，再决定要不要收紧阈值。
 
 ## 安装
 
@@ -71,8 +71,8 @@ dsh plugin --profile desktop add file:$(pwd)
 **C. 打包成 tarball 分发**
 
 ```bash
-npm pack                     # 产出 dsh-mmy-knight-0.3.5.tgz
-dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.5.tgz
+npm pack                     # 产出 dsh-mmy-knight-<version>.tgz（version 见 package.json）
+dsh plugin --profile desktop add file:./dsh-mmy-knight-<version>.tgz
 ```
 
 ### 装完怎么确认
@@ -146,8 +146,10 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `thinkingLangGuard` | 1 | 思考语言守卫（每轮注入中文约束 + 检测英文思考） |
+| `thinkingLangStyle` | 1 | 每轮注入交流习惯三条（语音播报 / 表情包 / 重启方式）；与语言约束分开，不想被提醒就关这个 |
 | `thinkingLangStrict` | 1 | 检测到英文思考就强制中文重来（会多花一次生成） |
 | `timeZoneHint` | 1 | 每轮注入时区基准：固定 UTC+8 / Asia/Shanghai + 注入时刻的当前时间 |
+| `actionAnchor` | 1 | 每轮注入行动锚：一步只做一件事、调用工具前不加引导句、不原地复述；与语言约束分开开关 |
 | `outputCompleteness` | 1 | 每轮注入完整度要求（结论 / 依据 / 过程齐全，不许为了利落砍验证步骤） |
 
 ### 调度器重试
@@ -171,7 +173,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `cacheDir` | `$DSH_HOME/cache` | 日志与状态目录 |
+| `cacheDir` | 留空（= `$DSH_HOME/cache`） | 日志与状态目录 |
 
 日志都在 `<cacheDir>` 下：
 
@@ -187,7 +189,7 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 ### 复读拦截：什么算复读
 
-七条判据，命中任意一条就打断：
+九条判据，命中任意一条就打断：
 
 | 判据 | 触发条件 |
 | --- | --- |
@@ -195,8 +197,10 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 | **整段重复** | 连续 `repeatGuardParaMin` 行完全相等 |
 | **句子复读** | 同一句在 40 句窗口里出现 `repeatGuardSentMin` 次，且去重率 ≤50%（4 种说法循环也算） |
 | **原地打转** | 短行在窗口里重复 `repeatGuardLoopMin` 次 |
+| **最长连续相同句** | 句子级最长连续相同 `repeatGuardMaxRun` 句（`0` = 关；行首编号/缩进不同时行级判据会漏，这条补上） |
 | **口头禅** | 同一极短句出现 `repeatGuardShortRepeat` 次 |
 | **两字行口癖** | ≤2 字的行在 40 行窗口出现 `repeatGuardTinyRepeat` 次且占比 ≥10% |
+| **系统提醒复读** | 含「（过程纪律提醒）」标记的行连续 `repeatGuardNudgeRun` 行；单行里该标记出现 ≥5 次也直接命中 |
 | **工具调用重复** | 同参数同工具在最近 `repeatGuardToolWindow` 步里重复 `repeatGuardToolLoop` 次 |
 
 **思考段有 600 字门槛**（`THOUGHT_MIN_CHARS`）：不足 600 字不做整段判据。门槛从初版就在，代价是短思考里反复的「写。」「跑。」不会被拦 —— 正文通道不受此限。这个数字有常量、有注释、有测试（改数字必须同步改文档）。
@@ -251,13 +255,14 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 分句去重率参考：正常 ≥0.90、0.78–0.88 轻度、0.54–0.71 明显退化。
 
-### 台账口径：十一档
+### 台账口径：十二档
 
 复读台账的分类只有一份实现：`lib/repeat.js` 的 `classifyRepeatRow()` / `tallyRepeatRows()`，健康面板（`readGuardHits`）与 `knight_repeat_stats` 共用。2026-11-27 之前两边各写一套 if，同一条 `tool:'fused'` 记录面板报「工具提醒被抑制」、统计工具报「熔断截断」，数字对不上。
 
 | 档位 | 含义 | 算命中吗 |
 | --- | --- | --- |
 | `fold` | 退化步折叠 | 否 |
+| `foldError` | 折叠/预扫自身出错（`fold:'error'` / `'sweep-error'`） | 否 |
 | `suppressed` | 限流暂存 | 否 |
 | `toolHit` | 工具循环提醒 | 否 |
 | `toolSuppressed` | 工具提醒被抑制 | 否 |
@@ -271,7 +276,9 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 
 **为什么两种截断要分开**：混成一档时，普通拦截会被从「命中」里扣掉，真台账实测命中数从 140 掉到 0，而它本来是命中过的。`fused:true` 的熔断截断才是「没命中却截了」，两者对外含义完全不同。
 
-**判定顺序**（旧行也要能读懂）：折叠 / 限流暂存 / 工具事件 / 去重 → `recover` 终态 → `streamOutcome`（新行显式记 `'truncated'` 或 `'passed'`）→ 旧行推断。
+**为什么折叠出错要单列一档**：`fold:'error'` / `fold:'sweep-error'` 是折叠自己失败时写的行，以前一律落进 `fold`，面板上看着「折叠成功」，其实一次也没折 —— 拿故障冒充正常行为。单列后它仍不算命中，`repeatGuardStats` 会多给一个 `foldError` 计数和「折叠出错 N」的文案。
+
+**判定顺序**（旧行也要能读懂）：折叠出错 → 折叠 / 限流暂存 / 工具事件 / 去重 → `recover` 终态 → `streamOutcome`（新行显式记 `'truncated'` 或 `'passed'`）→ 旧行推断。
 
 旧行只认能确认的字段：`cooldown-pass` / `cooldown` 计冷却放行、`cooldown-cap` 计熔断截断；**`fused:false` 加有限的非负 `used` 就是旧普通拦截的证据**（0.2.5–0.2.8 思考段只写 `{kind, fused:false, used}`，不带 `where`，真台账有 133 条这种形状）；正文终处理那条（`where:'text'` 的 `recovery` / `handoff` / `exhausted`）在 0.2.8 其实没截断却写了 `fused:true`，且台账跨版本无版本号，一律归「历史熔断·结果未知」。**缺 `where` 的旧行同理 —— 缺省是最不可信的信号。**
 
@@ -316,17 +323,20 @@ curl -s "http://127.0.0.1:<端口>/api/mmy-knight/session-health" | head -c 400
 - **几何扩步的代价**：检查点稀疏，短暂混进思考的英文（几百字就被中文盖回去）可能漏报；换回来的是守卫不再阻塞长思考流
 - **中途转英文检出更晚**：`classifyThinking` 用全文比例判据（`cjk/chars < 0.05`），中段写英文再切回中文时英文被后文稀释，理论上限约等于「前缀中文长度 / 0.05」。已用测试锁住当前行为（`test/find-behavior.test.mjs`），没有改语义
 - **未闭合围栏内代码不剥**：`stripCode` 要求围栏配对，流到一半还没闭合时围栏内代码会整段进复读判据。同样已锁行为
-- **增量扫描的三道关**：①`size + mtimeMs + ino` 全等才复用；②变长时校验**整个已解前缀**的 `crc32`；③`statSync` 与 `readFileSync` 是两个操作，活跃文件被替换时可能存下不匹配的 size/offset（已知未覆盖，候选 `fstatSync` 绑定）。**「同 inode、同 size、把 mtime 恢复成原值」的外部覆写走不到校验** —— 它在读文件之前就 return 了
+- **增量扫描的三道关**：①`ino + size + mtimeMs + ctimeMs` 全等才复用（`isUnchanged`，唯一判据）；②变长时校验**整个已解前缀**的 `crc32`，对不上就从头解；③身份与字节**同源**——`openSync` 拿 fd → `fstatSync` 定 size/ino/mtime/ctime → `readFileSync(fd)` 读同一 fd → 复核 → `closeSync`（`readSessionFile`）。`listSessionFiles` 里的 `stat` 只负责挑文件与排序，不再参与「变没变」「读多少」。读到一半被追加：按首见尺寸截断（前缀没被改，尺寸与字节仍同源）；被截短：整份重读一次。
+- **ctimeMs 的边界**（它补的是「同 inode + 同 size + mtime 被精确恢复」的覆写缺口，实测这种覆写后 ctimeMs 仍前进约 60ms，见 `.cache/probe-ctime.md`）：①有提权能力的备份/同步工具理论上可连 ctime 一起伪造，本机无法验证，**未量化**；②FAT32 等文件系统上 ctime 精度可能降到 2 秒，等于只能抓到间隔 >2 秒的覆写；③复制/移动会产生新 inode，走 `ino` 判据，不依赖 ctime。旧状态没有 ctimeMs（升级后首轮）时该字段不参与比较，避免把一切判成「变了」而全量重解。
 - `crc32` 是完整性校验不是密码学签名：挡的是日志轮转、外部改写这类正常场景，挡不了故意凑巧碰撞
 - **折叠默认关**：开启前要先在真实宿主上验成对 tool-call/tool-result 跨度遮蔽、上下文可见性、重载重扫三个场景
 - 调度器重试依赖 `ctx.root.get('schedule')`；宿主没有 schedule 服务时静默跳过
 - 健康面板数据来自后台快照：`pending / stale` 时比真实情况旧几秒到几分钟，别当实时接口
+- **`outputCompleteness` 在设置页没有输入框**：它在 `lib/config.js` 里有 Schema、每轮注入也真的读它，但 `lib/client.js` 的 `FIELDS` 表没收录，所以设置 → 插件 → 小伊的守护骑士里改不到，只能写 `cordis.patch.yml`。补一行 `FIELDS` 即可（留给代码侧，本 README 只如实记录）
+- **`lib/index.js:72` 的可选链守卫无需改动**：`typeof ctx?.tools?.register !== 'function'` 只是能力探测、本身不抛；`ctx.tools` 的可用性由同文件 `export const inject = ['tools']` 保证（可选链挡不住 cordis 的 Proxy，所以用 inject 声明而不是靠可选链兜底），真正的 `register` 调用另在 `try` 里。审计 C8 的「守卫写在 try 外」不构成缺陷
 - **坏帧诊断只救「还读得到」的文件**：整个文件 open/read 失败（权限、文件变成目录、盘掉了）只能进 `failed` 摘要；该会话若之前有统计行会标 `stale` 保留旧数字，但那之后的新轮次一概看不到
 
 ## 开发
 
 ```bash
-npm test            # 195 例，本机 2–20 秒
+npm test            # 全绿，本机 3–20 秒（例数打印在末行，以实测为准）
 node --check lib/index.js
 ```
 
@@ -342,7 +352,13 @@ node --check lib/index.js
 - `debug.refresh` = `{inflight, coalesced, count, last, disposed, worker}`
 - `debug.backend` = `{requests, background, coalesced, sync, refreshing}`
 
-这些字段故意**不放快照顶层**：`/session-health` 有「列表」和「按 sessionId 查」两条路径，顶层加字段会让两者不一致。
+**诊断行与帧级账**（0.3.5.2 起；同步与工作线程两条路径都带，随快照写进 `.cache/knight-health.json`）：
+
+- `diagnostics[]` —— 每个「尾巴有半帧 / 中间有坏帧 / 一帧都解不出」的会话一行：`id`、`ws`、`state`、`reasonCode`、`skippedFrames` / `decodedFrames`（累计）、`framesDecoded` / `framesSkipped`（**本轮**实际解压 / 跳过帧数）、`tailOffset` / `tailBytes` / `tailRounds`（尾巴连续未补齐的轮数，只作参考，判停不看它）、`tailFirstSeenAt` / `tailKey` / `tailAgeMs` / `tailStallMs`（判停四件套，见下一节）、`rowState`（行标记与诊断同源，免得诊断说坏、行还标半帧）。
+- `frames[]` —— 本轮逐文件的帧级账，与会话行分开记：`{id, ws, framesDecoded, framesSkipped, decodedTotal, skippedTotal}`。**判据在 `framesDecoded`**：纯追加一帧必须恰好 1，文件没动必须恰好 0；累计值分不清「只扫了一个文件」和「从头重解了一遍」，所以抓「偷偷全量重扫」只看本轮值。读不了盘的那一轮不进 `frames`（没真解压，不冒充「解过 0 帧」），一帧都没解出来的坏文件照进。
+- 尾停四件套：`tailKey` = `ino + ':' + tailOffset`（文件身份 + 尾偏移的绑定键）、`tailFirstSeenAt` = 这个键首次出现的毫秒时间戳（键一变就重记）、`tailAgeMs` = 首见至今的毫秒数、`tailStallMs` = 观察窗（= 装配时的实际巡检周期）。
+
+上面 `debug.lastScan` / `debug.refresh` / `debug.backend` 三组故意**不放快照顶层**：`/session-health` 有「列表」和「按 sessionId 查」两条路径，顶层加字段会让两者不一致。（`diagnostics` / `frames` 是扫描结果本身，两条路径读同一份快照，所以留在顶层。）
 
 ## 版本历史
 
@@ -354,13 +370,13 @@ node --check lib/index.js
 
 | 档位 | 含义 | 怎么处理 |
 | --- | --- | --- |
-| `incompleteTail` | 尾部只有不完整的一帧（正在写 / 追加中途） | 停在该帧起点，下一轮补齐能接着解；**不算坏** |
-| `tail_stalled` | 同一尾偏移连续多轮没增长 | 半帧升级为坏尾，偏移仍保留 |
+| `incompleteTail` | 尾部只有不完整的一帧（正在写 / 追加中途） | 停在该帧起点，下一轮补齐能接着解；**不算坏**。首见那一轮 `tailAgeMs` 为 0，天然判不了停 |
+| `tail_stalled` | 同一「文件身份 + 尾偏移」熬满一个巡检周期（默认 300 秒）还没补齐 | 半帧升级为坏尾，偏移仍保留；判停依据自己出证（`tailKey` / `tailAgeMs` / `tailStallMs`） |
 | `partial` | 中间有帧解不开，但后面确实解出过有效帧 | 好帧全部留下，坏帧计 `skippedFrames` |
-| `corrupt` | 一帧都解不出来，且已排除「还在写」 | 该会话不产出统计行 |
+| `corrupt` | 一帧都解不出来，且前缀里没有任何可用数据（尾巴熬满观察窗仍不补齐，或坏帧之后再没解出过好帧） | 该会话不产出统计行 |
 | `unreadable` | open/read 等 I/O 失败 | 进失败摘要；有旧行就标 `stale` 保留 |
 
-判定顺序的关键一条：**单次解码不敢定罪**。同一尾偏移连一轮都没等到，就分不清「还在写」和「坏了」，所以 `corrupt` 由上层 `scanSessions` 按「多轮没增长 + 一帧没解出」判，`decodeFrames` 只报事实。
+判定顺序的关键一条：**单次解码不敢定罪，也不数「第几轮」**。现在按**首见时间**判停：给每个尾巴绑一个键 `tailKey = ino + ':' + tailOffset`（文件身份 + 尾偏移），`tailFirstSeenAt` 记这个键第一次出现的时刻，键一换（文件被替换、或尾巴往前走了）就立即重记。只有 `tailAgeMs = now - tailFirstSeenAt` 熬满 `tailStallMs`（= 一个实际巡检周期 `healthIntervalMs(cfg)`，默认 300 秒，即 `sessionHealthMinutes` 缺省 5 分钟）才允许判停；没熬满一律留在 `incompleteTail`。所以「启动扫一次 + 10 秒后补扫」这两轮隔得太短，**不再够格定罪**——按轮数判会在重启后当场误判。熬满后还要看前缀有没有可用数据（`turns > 0` 或 `decodedTotal > 0`）：有才升 `tail_stalled`，没有就是 `corrupt`；中间帧全坏、后面再没解出过好帧的，不等观察窗就按 `corrupt` 处理。`decodeFrames` 只报事实（半帧 / 坏帧 / 读不了），分档与判停都在上层 `scanSessions` 做；首见时间不跨重启持久化（`files` 活在实例内），升级前的老状态没有 `tailKey` / `tailFirstSeenAt`，会补记一次并写回，否则永远累不满观察窗。
 
 面板三处都能看到：汇总行「坏帧 N / 半帧 N / 读不了 N」，会话列表每行一个灰「半帧」或橙「坏帧」小标，徽章提示里也有一句。坏帧是文件层面的问题，不混进健康档位和复读命中数。
 

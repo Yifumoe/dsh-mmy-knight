@@ -53,6 +53,20 @@ function appendBuf(id, buf) {
   fs.appendFileSync(sessionFile(id), buf);
 }
 
+// 2026-11-28 0.3.5.2：尾停判据从「第几轮」改成「首见时间熬过一个巡检周期」，
+// 所以测试必须能推进时钟——真睡 300 秒不现实。clock() 给一个可控 now()。
+const STALL_MS = 300_000;
+
+function clock(start = 1_700_000_000_000) {
+  const c = { t: start };
+  c.now = () => c.t;
+  c.advance = (ms) => {
+    c.t += ms;
+    return c.t;
+  };
+  return c;
+}
+
 // ---------- ① 追加半帧后补齐 ----------
 
 test('half-written tail is incompleteTail, not corrupt;补齐后轮数补上', () => {
@@ -92,18 +106,31 @@ test('permanently broken tail keeps incompleteTail and turns into tail_stalled',
   appendBuf(id, bad);
 
   const files = new Map();
-  const r1 = scanSessions({ home: HOME, files });
+  const c = clock();
+  const r1 = scanSessions({ home: HOME, files, now: c.now });
   const d1 = r1.diagnostics.find((d) => d.id === id);
   assert.ok(d1, '坏尾必须报出来');
   assert.equal(d1.state, 'incompleteTail');
+  assert.equal(d1.tailAgeMs, 0, '首见那一轮等候时长必须是 0');
 
-  // 同一尾偏移、文件不再增长：第二轮就该升级成 tail_stalled
-  const r2 = scanSessions({ home: HOME, files });
+  // 宿主实际节奏：启动立刻扫一次、10 秒后再补一次。两轮只隔 10 秒，不许当成停滞。
+  c.advance(10_000);
+  const r2 = scanSessions({ home: HOME, files, now: c.now });
   const d2 = r2.diagnostics.find((d) => d.id === id);
   assert.ok(d2, '诊断不能因为 metadata 没变就凭空消失');
-  assert.equal(d2.reasonCode, 'tail_stalled');
-  assert.equal(d2.tailRounds, 2);
-  assert.equal(r2.sessions.find((s) => s.id === id).turns, 1, '已经解出的轮次不受影响');
+  assert.equal(d2.reasonCode, 'incompleteTail', '两轮之间只隔 10 秒，不能判停滞');
+  assert.equal(d2.tailAgeMs, 10_000);
+  assert.equal(d2.tailKey, d1.tailKey, '同一文件身份 + 同一尾偏移 → 绑定键不变');
+  assert.equal(d2.tailFirstSeenAt, d1.tailFirstSeenAt, '首见时间必须保持不动');
+
+  // 熬满一个巡检周期（默认 300 秒）才升级：这才是「真的停滞」。
+  c.advance(290_000);
+  const r3 = scanSessions({ home: HOME, files, now: c.now });
+  const d3 = r3.diagnostics.find((d) => d.id === id);
+  assert.equal(d3.reasonCode, 'tail_stalled');
+  assert.equal(d3.tailAgeMs, STALL_MS);
+  assert.equal(d3.tailStallMs, STALL_MS);
+  assert.equal(r3.sessions.find((s) => s.id === id).turns, 1, '已经解出的轮次不受影响');
 });
 
 // ---------- ③ 坏中间帧后接好帧 → partial ----------
@@ -136,15 +163,20 @@ test('no usable frame at all: incompleteTail first round, corrupt after it stops
   assert.equal(single.state, 'incompleteTail', '单次只敢说尾部未完成');
   assert.equal(single.decodedFrames, 0);
 
-  // 上层等一轮：同一尾偏移没增长、又没有一帧能解，才升级成 corrupt。
+  // 上层等一个巡检周期：同一尾偏移没增长、又没有一帧能解，才升级成 corrupt。
   const files = new Map();
-  const r1 = scanSessions({ home: HOME, files });
+  const c = clock();
+  const r1 = scanSessions({ home: HOME, files, now: c.now });
   assert.equal(r1.diagnostics.find((d) => d.id === id).reasonCode, 'incompleteTail');
-  const r2 = scanSessions({ home: HOME, files });
-  const d2 = r2.diagnostics.find((d) => d.id === id);
-  assert.equal(d2.reasonCode, 'corrupt');
-  assert.equal(d2.decodedFrames, 0);
-  assert.equal(r2.sessions.find((s) => s.id === id), undefined, '一帧都解不出来时不产出会话行');
+  c.advance(10_000);
+  const r2 = scanSessions({ home: HOME, files, now: c.now });
+  assert.equal(r2.diagnostics.find((d) => d.id === id).reasonCode, 'incompleteTail', '只隔 10 秒不算停滞');
+  c.advance(290_000);
+  const r3 = scanSessions({ home: HOME, files, now: c.now });
+  const d3 = r3.diagnostics.find((d) => d.id === id);
+  assert.equal(d3.reasonCode, 'corrupt');
+  assert.equal(d3.decodedFrames, 0);
+  assert.equal(r3.sessions.find((s) => s.id === id), undefined, '一帧都解不出来时不产出会话行');
 });
 
 // ---------- ④ 不可读文件旁仍有正常会话 ----------
@@ -192,19 +224,22 @@ test('a session with usable turns plus a broken tail is tail_stalled, never corr
   const id = 'sess-tailwithdata';
   writeFrames(id, [frame(1)]);
   const files = new Map();
-  const ok1 = scanSessions({ home: HOME, files });
+  const c = clock();
+  const ok1 = scanSessions({ home: HOME, files, now: c.now });
   assert.equal(ok1.sessions.find((s) => s.id === id).turns, 1);
   assert.equal(ok1.diagnostics.filter((d) => d.id === id).length, 0, '只有好帧时不该有诊断');
 
   appendBuf(id, Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.alloc(24, 0x45)]));
-  const r1 = scanSessions({ home: HOME, files });
+  const r1 = scanSessions({ home: HOME, files, now: c.now });
   assert.equal(r1.diagnostics.find((d) => d.id === id).reasonCode, 'incompleteTail');
 
-  const r2 = scanSessions({ home: HOME, files });
+  c.advance(STALL_MS);
+  const r2 = scanSessions({ home: HOME, files, now: c.now });
   const d2 = r2.diagnostics.find((d) => d.id === id);
   // 增量这一轮 decodedFrames 天然是 0；若只看它就会误判 corrupt。
   assert.equal(d2.reasonCode, 'tail_stalled', '有可用数据时不能判成 corrupt');
   assert.equal(d2.decodedFrames, 1, 'decodedFrames 是累计值');
+  assert.equal(d2.framesDecoded, 0, '本轮零解压（文件没动）——本轮值与累计值必须分开');
   assert.equal(r2.sessions.find((s) => s.id === id).diagState, 'tail_stalled', '行标记必须与诊断同源');
 });
 
