@@ -6,7 +6,7 @@
 
 | | |
 | --- | --- |
-| **当前版本** | 0.3.5.6 |
+| **当前版本** | 0.3.5.7 |
 | **测试** | `npm test` 全绿（本机约 4 秒；例数看末行输出，随用例增长） |
 | **运行要求** | Node.js >= 22.15（用到 `zlib.zstdDecompressSync`） |
 | **许可** | MIT |
@@ -361,6 +361,26 @@ node --check lib/index.js
 上面 `debug.lastScan` / `debug.refresh` / `debug.backend` 三组故意**不放快照顶层**：`/session-health` 有「列表」和「按 sessionId 查」两条路径，顶层加字段会让两者不一致。（`diagnostics` / `frames` 是扫描结果本身，两条路径读同一份快照，所以留在顶层。）
 
 ## 版本历史
+
+### 0.3.5.7（2026-11-29）Codex 复查 0.3.5.6 抓到的三处漏
+
+0.3.5.6 推上去之后请 Codex 独立看了一遍，它认可四条主体修复，但指出三处真漏。这三处都不是新功能写错，是**做对了大半、边界没兜住**。
+
+**① 播报名被削短：点号只占一个字符，却被当两个字符切。** `lib/progress.js` 的 `bareNarratorName()` 原来统一用 `cut + 2` 砍命名空间前缀。`pkg__mmy_say` → `mmy_say` 是对的（`__` 两字符），但 `vendor.mmy_say` → `my_say` 是错的（`.` 只占一字符），而清单里真正能调用的名字是 `vendor.mmy_say`。**提示里写一个不存在的工具名，比不写更糟**——模型会照着调、失败，还以为是自己操作错了。
+
+现在：内置三形态（`mmy_say` / `__mmy_say` / `.mmy_say`）与 `包名__mmy_say` 还原成裸名，其余带点号命名空间的名字**原样保留**（那是宿主给的可调用真名）。
+
+**② 能力探测只赌 `agent` 一个位置。** `agent/pre-step` 的两个钩子原来都写 `resolveNarrator(agent ?? ctx, cfg)`，而 `agent = payload?.agent`。宿主若把「本轮可用工具清单」挂在外层 payload（而不是 agent 对象上），两个钩子都会判 `unknown` 悄悄退回纯文字。现在改 `resolveNarrator(payload ?? agent ?? ctx, cfg)`，探测候选也补齐了 `agent.toolNames` / `agent.availableTools` / `agent.session.tools`，两个位置都查。
+
+**③ 巡检单查丢文件级诊断。** `/api/mmy-knight/session-health?sessionId=xxx` 走的是 `:1650` 那条分支，只回 `session`；而文件级诊断在列表路径里才带出。后果：会话不在列表里时，「宿主根本没有这个会话」与「文件名版本不认识」回的是同一个 `session: null`，前端分不出来——0.3.5.6 刚加的 `fileIssues` 在单查路径上等于白做。
+
+现在单查会带上该会话的 `fileIssues`，并用 `missing` 说清三态：`notFound`（确实没这个会话）/ `unsupportedFormat`（文件在，但版本名不认识）/ `readError`（读盘出错）。
+
+**回归**：`test/fixes-20261129-0357.test.mjs` 七例，全量 **284/284**。其中 ③b 守「列表路径也要带 `fileIssues` 与 `scannedDirs`」，③c 守「读文件阶段失败进的是 `failed` 摘要、不进 `fileIssues`，单查也得说清它不是不存在」——**两条读法、两条失败路径都得暴露，只测一条等于半条腿**。
+
+其中 ② 的用例特意分成「直接调 `resolveNarrator`」和「走真钩子」两条——第一版只有前者，把接线改回 `agent ?? ctx` 后**全绿**，等于没锁住；补了真钩子那条才在同样变异下变红。这条教训值得记：**测分类标签不等于测接线，钩子级行为必须走钩子**。
+
+三处变异验证（改回去→跑→还原→校验字节一致）：① 退回 `cut + 2` → 挂 2 例；② 接线退回 `agent ?? ctx` → 挂真钩子那 1 例；③ 单查退回只回 `session` → 挂 1 例。
 
 ### 0.3.5.6（2026-11-29）四条：兜底对齐 / tiny 随总开关 / 播报能力三态 / 巡检错误码分档
 
