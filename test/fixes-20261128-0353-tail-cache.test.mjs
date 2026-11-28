@@ -325,12 +325,17 @@ test('trimCache：容量按 turns/cnt 累加估算，超上限时淘汰最久没
   }
   const files = new Map();
   const round = 20;
-  const n = 700;
+  // 每条 1（条目）+ 3（轮）+ 700×3（逐句计数）= 2104 单位。
+  // 为什么每条造这么大：条数必须压到 CACHE_MAX_ENTRIES 以内，否则先被「条目数上限」删到 1000 条，
+  // 容量早就低于上限，这条用例就测不到容量那道闸了（2026-11-28 调上限时当场撞到）。
+  // 同时每条要够大：unit > CACHE_MAX_UNITS / (CACHE_MAX_ENTRIES/2) 才能用一半以内的条数超总量。
+  const unit = 1 + 3 + 700 * 3;
+  const n = Math.ceil((CACHE_MAX_UNITS * 1.1) / unit) + 1;
+  assert.ok(n < CACHE_MAX_ENTRIES, '夹条数必须低于条目上限，否则测的是条目闸不是容量闸');
   for (let i = 0; i < n; i += 1) {
-    files.set('u-' + i, { stat: { turns: makeTurns(3, 100) }, lastSeenRound: i });
+    files.set('u-' + i, { stat: { turns: makeTurns(3, 700) }, lastSeenRound: i });
   }
-  const unit = cacheCost(files.get('u-0'));
-  assert.equal(unit, 304, '1（条目）+ 3（轮）+ 300（逐句计数）= 304');
+  assert.equal(cacheCost(files.get('u-0')), unit, '单条容量必须是预期值，夹具没造错');
 
   let before = 0;
   for (const e of files.values()) before += cacheCost(e);

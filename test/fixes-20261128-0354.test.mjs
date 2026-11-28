@@ -59,9 +59,10 @@ test('trimCache：多个小项与大项共存时全部保留', () => {
 test('trimCache：大项剔除后如果小项总和仍超限，照常按 LRU 淘汰', () => {
   const round = 9;
   const files = new Map();
-  // 每项 120000 单位，两项就超 200000
-  files.set('big-a', makeEntry(120_000, 1));
-  files.set('big-b', makeEntry(120_000, 2));
+  // 每项 0.6 倍上限，两项合计 1.2 倍就超（按常量算，别写死绝对数字，否则调上限会牵连测试）
+  const each = Math.floor(CACHE_MAX_UNITS * 0.6);
+  files.set('big-a', makeEntry(each, 1));
+  files.set('big-b', makeEntry(each, 2));
 
   trimCache(files, round);
 
