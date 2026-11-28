@@ -183,6 +183,10 @@ test('文件被重建（新 inode）时首见时间重记，不继承旧文件�
 
   // 把同一个文件删掉、按字节原样重写：内容与长度一模一样，只有 inode 变了。
   // 这正是「复制/替换」在磁盘上的样子——旧绑定的等待时长不能顺延到新文件上。
+  //
+  // ⚠ 跨平台前提（复核 P7）：本用例依赖「删掉再写会产生新 inode」，NTFS/ext4 上成立；
+  // 复用 inode 的实现（部分 CoW 文件系统）上可能不成立，那时 tailKey 不变、断言会红。
+  // 仓库 CI 只跑 Windows/Linux，暂不需要跳过逻辑；换到别的文件系统先看这里。
   const file = sessionFile(id);
   const raw = fs.readFileSync(file);
   fs.unlinkSync(file);
