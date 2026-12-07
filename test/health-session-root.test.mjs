@@ -70,7 +70,7 @@ test('EACCES 保留有效快照和时间戳，恢复读权限后清除故障并�
   const disk = fs.readFileSync(engine.statePath, 'utf8');
   denied = true;
   // 用过期请求触发同步兜底，校验失败发生在请求处理中也能返回有效快照。
-  const fallback = createHealthRequestHandler({ engine, now: () => saved.at + 10_000, staleMs: 1, fallbackMs: 1 });
+  const fallback = createHealthRequestHandler({ engine, now: () => saved.at + 10_000, staleMs: 1, fallbackMs: 1, fallbackEnabled: () => true });
   const current = await get(fallback);
   assert.equal(current.syncScanned, true);
   assert.equal(current.rootState, 'sessionRootUnreadable');

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
   analyzeRepeat,
   checkFuse,
+  createStreamGuard,
   createTurnStoppingGuard,
   decideFuseAction,
   fingerprint,
@@ -395,6 +396,9 @@ test('guardStream：正文截断时 probe 到的 tool-call 不丢（GPT 审查�
       { type: 'text-delta', text: line, index: 0 },
       { type: 'text-delta', text: line, index: 0 },
       { type: 'text-delta', text: line, index: 0 },
+      { type: 'text-delta', text: line, index: 0 },
+      { type: 'text-delta', text: line, index: 0 },
+      { type: 'text-delta', text: line, index: 0 },
       { type: 'tool-call', name: 'read', index: 0 },
     ]),
     's1',
@@ -405,6 +409,8 @@ test('guardStream：正文截断时 probe 到的 tool-call 不丢（GPT 审查�
   }
   assert.ok(out.some((c) => c.type === 'finish' && c.reason?.kind === 'stop'), '应截断');
   assert.ok(out.some((c) => c.type === 'tool-call'), 'probe 到的 tool-call 应被转发，不能丢');
+  assert.ok(out.some((c) => c.type === 'block-end' && c.block?.text?.includes('本条已截断')), '正文截断要有可见的解释');
+  assert.ok(!out.some((c) => c.block?.text?.includes('正在续跑')), '截断不承诺续跑');
   rmSync(cfg.cacheDir, { recursive: true, force: true });
 });
 
@@ -501,7 +507,73 @@ test('guardStream：同指纹跨流第二次命中放行不重切（2026-11-11 �
   assert.ok(first.some((c) => c.type === 'finish'), '第一次应截断');
   const second = await run();
   assert.ok(!second.some((c) => c.type === 'finish'), '第二次同指纹应放行（续跑不再被切）');
-  assert.ok(second.some((c) => c.type === 'reasoning-delta'), '放行时内容要照常透传');
+  // 2026-12-06 H-01：不能只查「有 reasoning-delta」——probe 的「继续。」被吞时首个大块仍能满足旧断言。
+  const secondText = second.filter((c) => c.type === 'reasoning-delta').map((c) => c.text).join('');
+  assert.equal(secondText, `${text}继续。`, '放行时 probe 那一格也必须到达（字符守恒）');
+});
+
+test('dedupFingerprint：maxRun 证据的 N 变化不影响指纹（M-01）', () => {
+  const a = dedupFingerprint({ kind: 'loop', evidence: '最长连续 10 句', sample: '同一句。' });
+  const b = dedupFingerprint({ kind: 'loop', evidence: '最长连续 17 句', sample: '同一句。' });
+  assert.equal(a, b, 'N 变化必须命中同一指纹');
+});
+
+test('guardStream：思考段也跑 4d 两字行口癖（tinyRepeatMin 接线）', async () => {
+  const cfg = fullCfg({
+    bodyGuard: false,
+    echoMin: 99,
+    paraMin: 99,
+    sentMin: 99,
+    loopMin: 0,
+    shortRepeatMin: 99,
+    tinyRepeatMin: 5,
+    maxRunMin: 0,
+    nudgeRun: 99,
+    fuse: 99,
+    dedup: false,
+  });
+  const state = newState();
+  const tiny = Array.from({ length: 9 }, () => '催');
+  const lines = [];
+  for (let i = 0; i < 72; i += 1) lines.push(`第 ${i} 步读了一个不同的文件，并写下一句足够长的说明文字。`);
+  for (const t of tiny) lines.push(t);
+  const thought = lines.join('\n');
+  assert.ok(thought.length >= 600, '要过思考段 600 字门槛');
+  const out = [];
+  for await (const c of guardStream(
+    fromList([
+      { type: 'reasoning-delta', text: thought, index: 0 },
+      { type: 'reasoning-delta', text: '继续。', index: 0 },
+    ]),
+    'sess-4d',
+    state,
+    () => cfg,
+  )) out.push(c);
+  assert.ok(out.some((c) => c.type === 'finish'), '4d 命中应截断');
+  assert.ok(out.some((c) => c.type === 'block-end' && c.block?.type === 'reasoning'), '要补 reasoning block-end');
+});
+
+test('冷却期日志降频：10 次冷却命中只记首条与第 10 条', async () => {
+  const dir = tempDir();
+  const cfg = fullCfg({ cacheDir: dir, dedup: false, fuse: 2, cooldownMax: 99 });
+  const state = newState();
+  const big = Array.from({ length: 220 }, () => '做。').join('\n');
+  const run = async () => {
+    for await (const _c of guardStream(
+      fromList([
+        { type: 'reasoning-delta', text: big, index: 0 },
+        { type: 'reasoning-delta', text: '继续。', index: 0 },
+      ]),
+      'sess-L',
+      state,
+      () => cfg,
+    )) { /* drain */ }
+  };
+  for (let i = 0; i < 13; i += 1) await run();
+  const rows = readFileSync(join(dir, 'repeat-guard.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const cooldown = rows.filter((r) => r.recover === 'cooldown-pass');
+  assert.ok(cooldown.length >= 1, '冷却期至少要有一条日志');
+  assert.ok(cooldown.length <= 2, `冷却期日志应降频，实际 ${cooldown.length} 条`);
 });
 
 test('repeatGuardStats：冷却放行不计入熔断截断（2026-11-11 口径修复 + 11-27 历史档）', () => {
@@ -527,4 +599,41 @@ test('repeatGuardStats：冷却放行不计入熔断截断（2026-11-11 口径�
   assert.ok(out.includes('冷却放行 2'), out);
   assert.ok(out.includes('历史熔断·结果未知 1'), out);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test('R-14：delta 缺 text 时窗口不拼成 undefined（2026-12-06 补遗）', async () => {
+  const cfg = fullCfg();
+  const state = newState();
+  const out = [];
+  for await (const c of guardStream(
+    fromList([
+      { type: 'reasoning-delta', index: 0 },
+      { type: 'reasoning-delta', text: '正常一句。', index: 0 },
+    ]),
+    'sess-R14',
+    state,
+    () => cfg,
+  )) out.push(c);
+  assert.ok(out.some((c) => c.type === 'reasoning-delta'), '缺 text 的块也要透传');
+});
+
+test('R-15：purpose:null 仍进守卫，purpose:"compress" 透传（2026-12-06 补遗）', async () => {
+  const big = Array.from({ length: 220 }, () => '做。').join('\n');
+  const run = async (purpose) => {
+    const state = newState();
+    const guard = createStreamGuard(state, () => fullCfg({ fuse: 2 }));
+    const out = [];
+    for await (const c of guard(
+      { purpose, sessionId: 'sess-R15' },
+      () => fromList([
+        { type: 'reasoning-delta', text: big, index: 0 },
+        { type: 'reasoning-delta', text: '继续。', index: 0 },
+      ]),
+    )) out.push(c);
+    return out;
+  };
+  const withNull = await run(null);
+  assert.ok(withNull.some((c) => c.type === 'finish'), 'purpose:null 要进守卫并被截断');
+  const withAux = await run('compress');
+  assert.ok(!withAux.some((c) => c.type === 'finish'), '辅助流原样透传');
 });

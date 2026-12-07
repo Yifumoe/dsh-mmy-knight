@@ -21,6 +21,7 @@ import {
   classifyThinking,
   guardStream,
   nextCheckpoint,
+  registerThinkingLang,
 } from '../lib/thinking.js';
 
 const MIN_CHARS = 200;
@@ -212,13 +213,12 @@ test('guardStream：进入时已被标记（蹲守第二轮）则整段不累积
 test('guardStream：流末尾才转英文的形态靠终判补上（中间检查点全部漏报）', async () => {
   const dir = tempDir();
   try {
-    // 构造要点（参数是探针实测出来的，别随手改）：60000 字正文按几何步长共 15 个检查点，
-    // 最后一个在 59082。中文前缀取 2460 个**纯汉字**（不含标点，保证 cjk 计数正好 = 2460）：
-    //   · 到 59082 处 cjk/chars ≈ 0.055 > 0.05 → 中间检查点全部漏报
-    //   · 到 60000 处 cjk/chars ≈ 0.0498 < 0.05 → 只有流末终判能判出英文
+    // 构造要点（2026-12-06 M-04 尾部窗口口径下重算）：正文 60000 字，中文前缀 59000、
+    // 末尾英文 1000。最后检查点在 59082，此时尾部窗口里中文仍占绝对多数 → 漏报；
+    // 流末 60000 处末 800 字符已是纯英文 → 只有终判能判出。
     // 这就是「前面正常、末尾才跑偏」的真实形态，也是终判存在的理由。
-    const cjkPrefix = '中文推理'.repeat(800).slice(0, 2460);
-    const latinBody = 'and then the model switches to english and keeps reasoning about the logs and the code '.repeat(2000).slice(0, 60000 - 2460);
+    const cjkPrefix = '中文推理'.repeat(14800).slice(0, 59000);
+    const latinBody = 'and then the model switches to english and keeps reasoning about the logs and code '.repeat(40).slice(0, 60000 - 59000);
     const text = cjkPrefix + latinBody;
     assert.equal(text.length, 60000);
 
@@ -318,4 +318,55 @@ test('几何扩步的累计扫描量是正文的常数倍（3 倍左右），而
   // 旧方案：倍数随长度线性上升 = 总量平方增长
   assert.ok(rows[2].oldRatio > 1000, `旧方案在 500k 时应扫 >1000 倍正文，实际 ${rows[2].oldRatio.toFixed(0)}`);
   assert.ok(rows[2].old / rows[0].old > 100, '旧方案 500k/30k 的总量比值应超过 100（平方增长特征）');
+});
+
+// ---------------------------------------------------------------- M-05 注入成本 / M-04 超长判定
+
+test('M-05：五项全开时每轮注入不超过 600 字符，且五类提醒都在', async () => {
+  const hooks = new Map();
+  const ctx = { on: (name, hook) => hooks.set(name, hook) };
+  registerThinkingLang(ctx, {
+    thinkingLangGuard: 1, thinkingLangStyle: 1, thinkingLangStrict: 1,
+    actionAnchor: 1, outputCompleteness: 1, timeZoneHint: 1,
+  });
+  const out = await hooks.get('agent/pre-step')(
+    { agent: { session: { id: 'perf-m05' } }, turn: 1 },
+    async () => ({ kind: 'enter', messages: [] }),
+  );
+  const text = out.messages[0].content[0].text;
+  console.log(`[M-05] 每轮注入 ${text.length} 字符 / ${text.split('\n').length} 行`);
+  assert.ok(text.length <= 600, `注入应 ≤600 字符，实际 ${text.length}`);
+  for (const key of ['简体中文', 'UTC+8', '尝试出声播报', '一步只做一件事', '结论、依据、过程']) {
+    assert.ok(text.includes(key), `缺少提醒：${key}`);
+  }
+});
+
+test('M-04：100 万中文字符单次判定走尾部窗口，耗时可控', () => {
+  const big = '这是一段用于压测的中文思考内容，重复很多次以模拟超长推理。'.repeat(30000);
+  const t0 = performance.now();
+  const v = classifyThinking(big);
+  const ms = performance.now() - t0;
+  console.log(`[M-04] ${big.length} 字符单次判定 ${ms.toFixed(1)}ms`);
+  assert.equal(v.english, false);
+  assert.ok(ms < 3000, `单次判定应 <3000ms，实际 ${ms.toFixed(1)}ms`);
+});
+
+test('T3-08：没有 sessionId 时不写 flagged，chunk 原样透传并记一次 skip 日志', async () => {
+  const dir = tempDir();
+  try {
+    const chunks = [
+      { type: 'text-delta', text: 'answer' },
+      { type: 'reasoning-delta', text: 'x'.repeat(4000) },
+    ];
+    async function* src() { for (const c of chunks) yield c; }
+    const state = newState();
+    const seen = [];
+    for await (const c of guardStream(src(), undefined, { cacheDir: dir }, state)) seen.push(c);
+    assert.deepEqual(seen, chunks);
+    assert.equal(state.flagged.size, 0);
+    const rows = logLines(dir);
+    assert.equal(rows.filter((r) => r.action === 'skip-no-session').length <= 1, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

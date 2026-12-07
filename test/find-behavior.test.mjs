@@ -4,10 +4,10 @@
  * 这两条是复审时记下的既有检测债，语义暂不改，但先把「现在到底是什么行为」锁住，
  * 免得以后动判据时悄悄变了却没人发现。
  *
- * FIND-1 中途转英文检出更晚：classifyThinking 用的是全文比例判据
+ * FIND-1 中途转英文（2026-12-06 M-04 已修）：旧判据用全文比例
  *   chars >= MIN_CHARS(200) && latin >= MIN_LATIN(150) && cjk / chars < MAX_CJK_RATIO(0.05)
- * 中段写一段英文、后面又切回中文时，英文会被后文中文稀释，永远过不了 5% 阈值。
- * 理论上限大约是「前缀中文长度 / 0.05」，所以中文越多越不可能检出。
+ * 中段写英文、后面又切回中文时会被稀释，永远过不了 5% 阈值；中文越多越检不出。
+ * 现在改为尾部窗口判定（最近 3000 字符，末 800 字符再看一次），下面锁住新口径。
  *
  * FIND-2 未闭合围栏内代码不剥：stripCode 的 /```[\s\S]*?```/g 要求围栏配对，
  * 流到一半还没闭合时，围栏里的代码会整段进复读判据。
@@ -55,18 +55,20 @@ test('FIND-1：纯英文能被检出（判据本身没坏）', async () => {
   assert.equal(await detected(en(4000)), true);
 });
 
-test('FIND-1：中文前缀 3000 后再接英文 40000 —— 被稀释，检不出', async () => {
-  // 锁住现状。以后若改成「分段判定」或「滑动窗口」，这条应该翻成 true。
-  assert.equal(await detected(zh(3000) + en(40000)), false);
+test('FIND-1：中文前缀 3000 后再接英文 40000 —— 尾部窗口能检出', async () => {
+  assert.equal(await detected(zh(3000) + en(40000)), true);
 });
 
-test('FIND-1：中段写 2000 字英文再切回中文 —— 检不出', async () => {
-  assert.equal(await detected(zh(3000) + en(2000) + zh(20000)), false);
+test('FIND-1：中文 200 字 + 英文 800 字 —— 整体比例仍偏中文，但尾部判英文', async () => {
+  assert.equal(await detected(zh(200) + en(800)), true);
 });
 
-test('FIND-1：中文 20000 后再接英文 40000 —— 中文占比 33%，同样检不出', async () => {
-  // 正文 20000 中文 + 40000 英文，中文占比 33%，远超 5%，同样检不出。
-  assert.equal(await detected(zh(20000) + en(40000)), false);
+test('FIND-1：中段写 2000 字英文再切回中文 —— 英文段当时就会被检出', async () => {
+  assert.equal(await detected(zh(3000) + en(2000) + zh(20000)), true);
+});
+
+test('FIND-1：中文 20000 后再接英文 40000 —— 中文占比 33%，但尾部仍是英文', async () => {
+  assert.equal(await detected(zh(20000) + en(40000)), true);
 });
 
 test('FIND-1：不同 delta 切分下结论一致', async () => {
@@ -75,7 +77,7 @@ test('FIND-1：不同 delta 切分下结论一致', async () => {
   const b = await detected(text, { deltaSize: 1000 });
   const c = await detected(text, { deltaSize: 7777 });
   const d = await detected(text, { deltaSize: text.length });
-  assert.deepEqual([a, b, c, d], [false, false, false, false]);
+  assert.deepEqual([a, b, c, d], [true, true, true, true]);
 });
 
 test('FIND-2：闭合围栏内的代码被剥掉', () => {
@@ -84,10 +86,10 @@ test('FIND-2：闭合围栏内的代码被剥掉', () => {
   assert.equal(out, 'before after');
 });
 
-test('FIND-2：未闭合围栏内的代码没被剥（现状，等于整段进复读判据）', () => {
+test('FIND-2：未闭合围栏内的代码不进入复读判据', () => {
   const text = 'before\n```js\nsecret code line here';
   const out = stripCodeTail(text);
-  assert.ok(out.includes('secret code line here'));
+  assert.equal(out.trim(), 'before');
 });
 
 test('FIND-2：围栏闭合标记横跨 delta 时，终态与整段一致', () => {

@@ -60,13 +60,22 @@ test('⑥多个命名空间候选无法消歧 → 不点名（宁可手动）', 
   assert.match(text, /自行新开会话/);
 });
 
-test('⑦探测本身：明确空清单返回空 Set，不继续往更宽的来源找', () => {
+test('⑦探测本身：空清单继续往后面的来源找，不判成「确认没有」', () => {
+  // 2026-12-01 改口径：读到空集合只说明「这一层没告诉我」，不代表确认没有。
+  // 原实现在第一个非 null 就 return，空数组会把后面真有清单的字段整个盖掉
+  // ——第三方复查称的白降级，实测 7 种形状里 5 种中招。
   const listed = probeToolNames({
     toolNames: [],
     tools: { available: ['mmy_new_chat'] },
   });
   assert.ok(listed instanceof Set);
-  assert.equal(listed.size, 0, '明确空清单就到此为止，别退到全局注册表');
+  assert.equal(listed.size, 1, '前面空、后面有，就该拿到后面的（不是空 Set）');
+  assert.ok(listed.has('mmy_new_chat'));
+});
+
+test('⑦b 所有来源都空 → null（unknown），调用方不猜', () => {
+  assert.equal(probeToolNames({ toolNames: [], tools: { available: [] } }), null);
+  assert.equal(probeToolNames({}), null);
 });
 
 test('⑧播报那套剥前缀规则不适用于开会话：命名空间名原样保留', () => {

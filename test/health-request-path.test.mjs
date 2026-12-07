@@ -32,7 +32,7 @@ import { GUARD_LOG_NAME, readGuardRows } from '../lib/repeat.js';
  */
 
 /** 假 engine：build() 返回可控快照，scan() 只计数并更新快照（不碰磁盘）。 */
-function fakeEngine(initial, { scanMs = 0 } = {}) {
+function fakeEngine(initial, { scanMs = 0, scanResult } = {}) {
   const state = { result: initial, scans: 0, buildCalls: 0 };
   return {
     state,
@@ -42,6 +42,8 @@ function fakeEngine(initial, { scanMs = 0 } = {}) {
     },
     scan() {
       state.scans += 1;
+      // M-03：可注入「这一轮没扫出快照」的返回值（如卸载后的 {cancelled:true}）。
+      if (scanResult !== undefined) return scanResult;
       // scanMs 只是让人看得懂「这一步本来是同步阻塞的」，测试里不真睡
       void scanMs;
       state.result = {
@@ -233,7 +235,7 @@ test('兜底开关关闭：快照再旧也绝不同步扫（只排后台刷新�
 test('兜底开关打开：快照超过兜底阈值（10 分钟）且没在扫 → 请求内同步补扫一次', async () => {
   const engine = fakeEngine(snapshot(HEALTH_FALLBACK_MS + 60_000));
   const dq = deferredQueue();
-  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer, fallbackEnabled: () => true });
 
   const res = await get(handler);
   assert.equal(engine.state.scans, 1, '超兜底阈值且空闲时应同步补扫');
@@ -247,7 +249,7 @@ test('兜底开关打开：快照超过兜底阈值（10 分钟）且没在扫 �
 test('兜底不抢正在跑的后台刷新：已有 inflight 时不同步扫', async () => {
   const engine = fakeEngine(snapshot(HEALTH_FALLBACK_MS + 60_000));
   const dq = deferredQueue();
-  const handler = createHealthRequestHandler({ engine, defer: dq.defer });
+  const handler = createHealthRequestHandler({ engine, defer: dq.defer, fallbackEnabled: () => true });
 
   // 先排一个后台刷新（此刻它还没跑，inflight 已置位）
   handler.refreshInBackground();
@@ -338,8 +340,24 @@ test('兜底阈值取 10 分钟：配置可覆盖，下限 60 秒', () => {
   assert.equal(HEALTH_STALE_MS, 60_000, '兜底常量仍是 60 秒（拿不到配置时才用）');
   assert.equal(healthFallbackMs({}), 600_000);
   assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 30 }), 30 * 60_000);
-  assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 0 }), 600_000, '0 当非法值回默认');
+  assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 0 }), 60_000, '0 是合法值：进 clamp 后落 60 秒下限');
   assert.equal(healthFallbackMs({ sessionHealthFallbackMinutes: 0.1 }), 60_000, '下限 60 秒');
+});
+
+test('M-03：engine 已卸载导致 scan 返回 cancelled 时，不落 500、列表仍带 sessions+summary', async () => {
+  // 快照老于兜底阈值 → 请求路径会走同步兜底分支，而 engine.scan() 此时返回 {cancelled:true}
+  const engine = fakeEngine(snapshot(HEALTH_FALLBACK_MS + 60_000), { scanResult: { cancelled: true } });
+  const handler = createHealthRequestHandler({ engine, defer: (fn) => fn(), fallbackEnabled: () => true });
+
+  const list = await get(handler);
+  assert.equal(list.code, 200, '取消不是错误，列表不许落 500');
+  assert.ok(Array.isArray(list.body.sessions), '列表必须仍带 sessions 数组');
+  assert.equal(list.body.sessions.length, 0, 'cancelled 不是快照，按空结果处理');
+  assert.ok(list.body.summary, '摘要不能缺');
+
+  const one = await get(handler, '?sessionId=session-a');
+  assert.equal(one.code, 200, '单查也不许落 500');
+  assert.equal(one.body.session, undefined, '无快照时单查走空结果分支，不带 session 字段');
 });
 
 test('readGuardHits 走共用读取：轮转卷（.1）里的记录也能算进面板', () => {

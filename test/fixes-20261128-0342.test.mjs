@@ -108,14 +108,14 @@ test('退避闸门：活线程一轮失败后，退避期内不再投递', async
   scanner.dispose();
 });
 
-test('B3 未闭合围栏：切点不得退到围栏开头（否则退化成全文剥离）', () => {
+test('B3 未闭合围栏：大段代码不进入散文剥离窗口', () => {
   const prose = '我先看一下这个文件的实现，然后再决定怎么改。'.repeat(40);
   const js = 'const value = 12345;\n'.repeat(2000);
   const text = prose + '\n```js\n' + js;
   const trace = {};
   const out = stripCodeTail(text, { trace });
-  assert.ok(trace.start > 0, '应只剥尾部窗口，start 必须 > 0（退化成 0 就是全文剥离）');
-  assert.ok(text.length - trace.start < text.length / 2, '窗口应远小于全文');
+  assert.ok(trace.span < text.length / 2, '只剥离围栏前的散文，不能复制整个代码块');
+  assert.equal(out.trim(), prose);
   assert.ok(stripCode(text).endsWith(out), '剥离结果仍然是全文剥离的后缀（判据等价）');
 });
 

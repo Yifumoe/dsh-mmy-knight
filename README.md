@@ -2,7 +2,7 @@
 
 **小伊的守护骑士**是一个 DeepSeek Harness（DSH）插件，提供复读拦截、思考语言守卫、会话巡检和调度器重试，也可按需提醒模型汇报进度。
 
-**版本 0.3.7** · **Node.js ≥ 22.15** · [MIT 许可](LICENSE)
+**版本 0.3.8** · **Node.js ≥ 22.15** · [MIT 许可](LICENSE)
 
 [安装前评估](#装之前先评估) · [安装](#安装) · [配置](#配置) · [判据详解](#判据详解) · [故障排查](#故障排查) · [已知边界](#已知边界) · [开发](#开发) · [版本历史](#版本历史)
 
@@ -10,7 +10,7 @@
 
 1. **宿主兼容性。** 确认 DSH 提供 `llm/stream`、`agent/pre-step` 和 `agent/turn-stopping`。巡检还需要宿主的 Node.js 运行时支持 Zstd。安装后需重启 DSH，重启会中断正在运行的任务，请安排在空闲时段。
 2. **生成行为。** 思考语言守卫、每轮提示和严格模式默认开启，检测到英文思考时可能要求模型重新生成。复读拦截默认关闭，启用后也会检查正文，命中时可能截断输出。开启拦截并达到熔断交接条件时，默认会提示模型写 `memory/交接.md` 并新建会话；该步会先确认本轮清单里有没有可点名的建会话工具，有才点名，缺工具或无法确认时不点名、改为把交接摘要交给你自行开新会话。只想拦截时设 `repeatGuardHandoff: 0`。
-3. **后台行为。** 巡检默认每 5 分钟读取最近 3 天活跃的会话，每轮最多 60 个，并保存本地快照。调度器重试默认每 60 秒发一次驱动请求。介意读取会话日志，可先设 `sessionHealthEnabled: 0`。
+3. **后台行为。** 巡检默认每 5 分钟读取最近 3 天活跃的会话，每轮最多 60 个（`sessionHealthLimit` 可调），并保存本地快照。调度器重试默认每 60 秒发一次驱动请求。介意读取会话日志，可先设 `sessionHealthEnabled: 0`。
 
 **播报可选。** 过程纪律提醒默认关闭。开启后，确认工具可用时才点名播报工具。工具缺失或清单不可读时，过程提醒使用文字。默认开启的每轮交流提示也只在确认工具可用时点名，并保留文字备选。
 
@@ -36,7 +36,7 @@ dsh plugin --profile desktop add "file:$(pwd)"
 
 ```bash
 npm pack
-dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
+dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.8.tgz
 ```
 
 ### 确认安装
@@ -112,7 +112,7 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `scheduleRetryEnabled` | 1 | 总开关 |
-| `scheduleRetryIntervalSec` | 60 | 心跳间隔（秒，最小 5） |
+| `scheduleRetryIntervalSec` | 60 | 心跳间隔（秒）。设置范围 0~2,147,483 秒，运行时最短 5 秒（0 与 1~4 也按 5 秒跑；负数由配置 schema 拒绝，存量配置运行时同样夹到 5 秒） |
 
 这个钩子**只发出驱动请求，不等待也不消费结果**：`requestDrive()` 在当前宿主返回 `undefined`（不是 thenable），
 所以调用返回不代表任务已执行成功；任务结果与内部异步错误以宿主调度日志为准。
@@ -126,10 +126,11 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `sessionHealthEnabled` | 1 | 巡检总开关 |
-| `sessionHealthMinutes` | 5 | 巡检间隔（分钟）。**改它需重载插件**：定时器与快照过期阈值都在装配时定死 |
+| `sessionHealthMinutes` | 5 | 巡检间隔（分钟），设置上限 35,791 分钟。修改后需重载插件，定时器与快照过期阈值在装配时计算 |
 | `sessionHealthDays` | 3 | 只看最近几天的会话 |
+| `sessionHealthLimit` | 60 | 每轮最多纳入的会话数（至少 1；超限在 tick 日志告警） |
 | `sessionHealthFallbackScan` | 0 | 同步兜底扫盘开关（默认关；关着时请求永远只读快照） |
-| `sessionHealthFallbackMinutes` | 10 | 兜底阈值（分钟，下限 60 秒）：快照距今超过它、且当前没在扫，才同步补扫一次 |
+| `sessionHealthFallbackMinutes` | 10 | 兜底阈值（分钟，下限 60 秒、上限 1440 分钟）：快照距今超过它、且当前没在扫，才同步补扫一次 |
 
 ### 公共
 
@@ -156,8 +157,8 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
 | 判据 | 触发条件 |
 | --- | --- |
 | **碎嘴短句** | 整行等于 `ok.` / `好的。` 这类短句，连续出现 `repeatGuardEchoMin` 次（单字项固定 3 次）。白名单内的「好。好的。对。是的。嗯。行。可以。收到。明白。」放行 |
-| **整段重复** | 连续 `repeatGuardParaMin` 行完全相等 |
-| **句子复读** | 同一句在 40 句窗口里出现 `repeatGuardSentMin` 次，且去重率 ≤50%（4 种说法循环也算） |
+| **整段重复** | 至少 8 字的同一行连续出现 `repeatGuardParaMin` 次。正文阈值放宽，代码或纯符号另有更高门槛 |
+| **句子复读** | 同一长句在 40 句窗口里达到 `repeatGuardSentMin` 次，且窗口近半数可归为重复。短句保留上下文位置，避免长短句交替时误报 |
 | **原地打转** | 短行在窗口里重复 `repeatGuardLoopMin` 次 |
 | **最长连续相同句** | 句子级最长连续相同 `repeatGuardMaxRun` 句（`0` = 关；行首编号/缩进不同时行级判据会漏，这条补上） |
 | **口头禅** | 同一极短句出现 `repeatGuardShortRepeat` 次 |
@@ -166,6 +167,8 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
 | **工具调用重复** | 同参数同工具在最近 `repeatGuardToolWindow` 步里重复 `repeatGuardToolLoop` 次 |
 
 **思考段有 600 字门槛**（`THOUGHT_MIN_CHARS`）：不足 600 字不做整段判据。门槛从初版就在，代价是短思考里反复的「写。」「跑。」不会被拦 —— 正文通道不受此限。这个数字有常量、有注释、有测试（改数字必须同步改文档）。
+
+流式输出中，尚未闭合的代码围栏内容会跳过自然语言判据。拦截时仅清理能定位到的重复行，找不到可清理的行则完整保留已生成的文本。可见提示区分续跑与本轮结束。
 
 **动作阶梯**：
 
@@ -184,7 +187,7 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
 - 非 strict：记一条日志（`thinking-lang.log`）
 - strict：经 `agent/turn-stopping` 推「［语言纠正］刚才这一步的推理写成了英文。请改用简体中文重写这一步。」
 
-**围栏保护**：流式时围栏必然未闭合，代码里每个字母都会被算成 `latin`。`cutOpenFence()` 在围栏未闭合时只拿**围栏之前**的自然语言判定，闭合后恢复全文 —— 否则「中文散文 + 一段 JS」会被误判成英文思考，strict 下真的打断生成。
+**围栏与诊断输出**：只用自然语言判定。未闭合的代码围栏从起点起跳过，围栏位于文本开头时也是如此。闭合围栏中的代码、有明确格式的日志和堆栈，以及完整的独立 JSON 都排除在语言计数之外。
 
 ### 过程纪律
 
@@ -192,7 +195,7 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
 
 ### 会话健康徽章
 
-宿主侧零 token 读会话事件流（后台增量扫描，跑在 `worker_threads` 里），按轮统计 reasoning 里的短行占比与分句重复率。
+宿主侧零 token 读会话事件流（后台增量扫描，跑在 `worker_threads` 里），按轮分别统计思考段与正文的短行占比和分句重复率。现有徽章沿用最近思考段的档位；正文档位只有在异常（危险/留意）时才在会话行上单独标出，正常时不显示——正常时它和主档同义，纯属刷屏。
 
 **档位判据**（`judgeRows`）：
 
@@ -291,7 +294,7 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
 - **几何扩步的代价**：检查点稀疏，短暂混进思考的英文（几百字就被中文盖回去）可能漏报；换回来的是守卫不再阻塞长思考流
 - **中途转英文检出更晚**：`classifyThinking` 用全文比例判据（`cjk/chars < 0.05`），中段写英文再切回中文时英文被后文稀释，理论上限约等于「前缀中文长度 / 0.05」。已用测试锁住当前行为（`test/find-behavior.test.mjs`），没有改语义
 - **未闭合围栏内代码不剥**：`stripCode` 要求围栏配对，流到一半还没闭合时围栏内代码会整段进复读判据。同样已锁行为
-- **增量扫描的三道关**：①`ino + size + mtimeMs + ctimeMs` 全等才复用（`isUnchanged`，唯一判据）；②变长时校验**整个已解前缀**的 `crc32`，对不上就从头解；③身份与字节**同源**——`openSync` 拿 fd → `fstatSync` 定 size/ino/mtime/ctime → `readFileSync(fd)` 读同一 fd → 复核 → `closeSync`（`readSessionFile`）。`listSessionFiles` 里的 `stat` 只负责挑文件与排序，不再参与「变没变」「读多少」。读到一半被追加：按首见尺寸截断（前缀没被改，尺寸与字节仍同源）；被截短：整份重读一次。
+- **增量扫描的三道关**：①`ino + size + mtimeMs + ctimeMs` 全等才复用；②文件变长时分块校验**整个已解前缀**的 `crc32`，校验通过后仅把新增部分留在缓冲区。校验失败则从头解；③身份与字节同源：打开文件描述符，读取并复核同一个描述符，再关闭。扫描时发生追加按首见尺寸读取，截短时整份重读一次。
 - **ctimeMs 的边界**（它补的是「同 inode + 同 size + mtime 被精确恢复」的覆写缺口，实测这种覆写后 ctimeMs 仍前进约 60ms，见 `.cache/probe-ctime.md`）：①有提权能力的备份/同步工具理论上可连 ctime 一起伪造，本机无法验证，**未量化**；②FAT32 等文件系统上 ctime 精度可能降到 2 秒，等于只能抓到间隔 >2 秒的覆写；③复制/移动会产生新 inode，走 `ino` 判据，不依赖 ctime。旧状态没有 ctimeMs（升级后首轮）时该字段不参与比较，避免把一切判成「变了」而全量重解。
 - `crc32` 是完整性校验不是密码学签名：挡的是日志轮转、外部改写这类正常场景，挡不了故意凑巧碰撞
 - **折叠默认关**：开启前要先在真实宿主上验成对 tool-call/tool-result 跨度遮蔽、上下文可见性、重载重扫三个场景
@@ -302,7 +305,9 @@ dsh plugin --profile desktop add file:./dsh-mmy-knight-0.3.7.tgz
 
 ## 开发
 
-测试依赖 `@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools` 和 `@deepseek-ai/schemastery`。可将本地 DSH 依赖链接到 `node_modules/`。
+从源码检出目录运行下列命令。发布的插件包仅包含运行文件，测试用例随源码提供。
+
+运行插件需要 DSH 提供 `@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools` 和 `@deepseek-ai/schemastery`。在宿主外运行源码测试时，可将同版本的本地 DSH 依赖链接到 `node_modules/`。
 
 ```bash
 npm test            # 全绿，本机 3–20 秒（例数打印在末行，以实测为准）
@@ -312,6 +317,8 @@ node --check lib/index.js
 覆盖面：判据 / 熔断 / 流截断 / 折叠 / 工具循环 / 过程纪律 / 调度重试 / 分帧 / 巡检周期 / 台账口径 / 尾窗剥离 / 几何扩步 / 请求路径 / 工作线程 / 阈值边界 / 增量指纹。
 
 **测试必须能抓回归**：写完新用例，先把被测逻辑临时关掉跑一遍，确认它会变红。这一步做过和没做过，可信度差一个数量级 —— 本仓库有两条测试在空环境下 `0 === 0` 也能过，就是这么找出来的。
+
+**性能断言要在空载时看**：耗时类判据按相对系数（大/小规模比值）判定，并带一次重试；并行跑全量时 CPU 争抢偶尔抬高绝对值，真退化表现为比值明显超限，而不是单次毫秒数。
 
 **测试不读真实环境**：一律 `fs.mkdtempSync` 临时目录 + 自造 zstd 夹具。读真实 `~/.dsh` 的用例会随本机会话增长而随机变红（实测连跑三次 `164/163/162`，红的个数每次都不同）。
 
@@ -323,6 +330,8 @@ node --check lib/index.js
 | `GET /api/mmy-knight/session-health?sessionId=<会话ID>` | 指定会话及 `missing` 原因（若有） |
 
 两条路径都返回 `rootState`。`ok` 表示根目录可读，`empty` 表示根目录尚未建立或为空，`sessionRootUnreadable` 表示读取失败。首次扫描尚未返回时可能为 `null`。读取失败时，`fileIssues` 会带上原因，`at` 保留上一次有效快照的时间（从未成功时为 0）。
+
+`session.body` 单列正文档位。`limitedSessions` 是本轮因巡检上限未纳入的会话数，`guardLedger` 标明复读台账的读取状态。遇到超出预算的单条 JSONL 事件时，巡检跳过该行，在后续行继续，并通过 `jsonlOversizeLines` 报告。
 
 调试字段
 
@@ -348,6 +357,36 @@ node --check lib/index.js
 
 <details>
 <summary>查看版本历史和实现复盘</summary>
+
+### 0.3.8 后续（2026-12-06）两轮审计收口：12-04 P0–P2 + 12-06 二轮 43 条
+
+**12-04（`6f970d8`）P0–P2。** 工具调用参数绕过截断（H1：只对正文做截断，流式 chunk 按类型逐段判）；归档会话不参与巡检（H2，不占 `limit` 名额）；多轮归因（M5）；五项开关解耦（M9）；布尔配置容错（M10：`true/false`、`1/0`、`"1"/"0"` 都认）；阈值与裁剪窗（M1/M2）；健康面板 F1–F4（深色主题、轮询退避、有限次重试、文案）。
+
+**12-06 二轮（五维只读审查 + 独立复核，43 条）。**
+
+- **复读（`lib/repeat.js`）**：H-01 去重第二次 run 不再吞正文，放行文本与原始流逐字节一致（独立复现 662/662）；M-01 指纹口径；M-02 回归用例；12 条 low（含 R-14 的类型防御、R-15 的 `purpose: null` 判据）。
+- **会话健康（`lib/health.js`）**：M-03 卸载后 `scan` 返回 `cancelled` 不落 500，仍带 `sessions` + `summary`；M-06 `sessionHealthFallbackMinutes = 0` 收敛到 60 秒下限（不再被 `|| 10` 吞成 10 分钟）；8 条 low（归档名单坏 JSON 留痕、`allocUnsafe` 说明、tick 日志截断、`limit` 走配置（`sessionHealthLimit`，默认 60）、worker 透传、pool `messageerror`、`maxAgeDays` 下限）。
+- **思考语言 / 过程纪律（`lib/thinking.js`、`lib/progress.js`）**：M-04 尾窗剥离只统计尾部 3000 字，长思考不再整段误判；M-05 每轮注入精简（去掉与其它注入重叠的重复句）；T3-03/06/07/08 文案与三态口径。
+- **契约与设置页（`lib/client.js`、`lib/config.js`、`lib/schedule-retry.js`）**：M-07 `scheduleRetryIntervalSec = 0` 落 5 秒（与 README 一致）；M-06 兜底分钟字段加 `min/max/step` 并允许 0；T4-F3 提示改 40 句窗口；T4-F6/F7 分区与分组名对齐；T3-04/05 文案三态；T5-F1 性能断言改相对系数 + 一次重试；新增 `test/client-smoke.test.mjs`。
+- **补遗**：`repeatGuardStats` 的 `days = 0` 不再被 `|| 1` 吞；尾窗测试改断言 3000 字窗口；设置页深色主题变量化、健康轮询指数退避（5s→60s）、`getScope` 有限次重试。
+
+**验证。** 全量 363 例通过（45 个测试文件；补遗核对原始记录后新增 R-14/R-15 两个回归用例）。t1/t2 的原始报告在补遗时找回：t1 全文在会话 `6273e7f3` 的最终答复、t2 全文在 team.json 的 task output，43 条因此全部可对账（42 ✅ / 1 ◐ / 0 ✗ / 0 ?）。
+
+### 0.3.8（2026-12-01）0.3.7 审查的 26 条修复落地
+
+上游是 2026-11-30 对 0.3.7 的五路只读审查（26 条：high 7 / medium 11 / low 8）。修复主体由 Codex 在隔离仓库完成，我逐段复核后又补了一处它漏掉的退化。
+
+**复读判据（lib/repeat.js）。** 整段重复加最短行长门槛（正文不足 8 字的行不再单独触发）；句子复读只统计长句，短句保留位置不计数，去重率条件改成「窗口近半数可归为重复」；A/B 交替加同类条件，长短句交替不再误判；`trimRepeated` 在证据定位不到可删行时**完整保留原文**，不再砍半；代码围栏判据重写为 `stripInlineCode` + `scanFences` + `stripFencedSlice` + `openFenceStart` 三件套，支持 `~~~`、0–3 空格缩进、以及未闭合围栏（此前会把围栏后的散文一起吞掉）。
+
+**语言守卫（lib/thinking.js）。** 改为复用 `repeat.js` 的围栏实现，单一真相；新增 `stripDiagnostics` 剔除有明确格式的日志行、堆栈行和合法的独立 JSON，自然语言照常参与判定。
+
+**会话巡检（lib/health.js）。** 思考段与正文分两条通道统计（此前正文完全不进统计）；单行超过 256 KiB 的 JSONL 事件整行跳过并计数，不再撑爆解析；`st.tail` 改用 `Buffer.from(...).toString('utf16le')` 拷贝，避免一个小尾巴钉住整个大缓冲；`cacheCost` 把未完成尾部也算进容量单位；续解前缀改为分块累计 `zlib.crc32` 全量校验，校验不过就从头解，宁可多解一轮也不给错数字。
+
+**设置页（lib/client.js）。** 4 个 1/0 字段改 `switch`；带上下限的数值字段在保存前本地拦截，不再把越界值发给宿主后只看到一句「宿主拒绝了这次写入」；面板新增未扫描会话数、台账问题；正文档位只在异常时单独标出（正常时与主档同义，不重复显示）。
+
+**我补的一处。** Codex 版 `stripDiagnostics` 对未闭合 JSON 没有早退，每遇到一个形似 JSON 开头的行都要向后重扫整段剩余文本，块数一多就是 O(n²)：实测 400 个未闭合块 113 ms，早退版 0.8 ms。补了 `if (end === -1) { return kept.join('\n') + ... }` 早退，并把这条写成回归测试（`test/fixes-20261201-unclosed-json.test.mjs`，6 例，含 400 块不得超 50 块 6 倍的耗时判据）。
+
+**验证。** 全量 361 例通过（0.3.8 当时为 328 例，此后用例随修复持续增加）。行为对比用同一组样本喂新旧两版 `analyzeRepeat`：中文 6 字行重复 12 次旧判 `para:3`、新放过；长短交替 20 次旧判 `sent:20`、新放过；但 22 字长行重复 3 次仍判 `para:3` —— 放宽的是误判，真复读还拦得住。流式性能 12000 轮追加到 23.6 万字，单次 `stripCodeTail` 0.047–0.444 ms，不随长度增长。
 
 ### 0.3.7（2026-11-29）交接文案不再写死 mmy_new_chat
 

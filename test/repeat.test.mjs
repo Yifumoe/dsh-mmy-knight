@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { analyzeRepeat, detectTinyLines } from '../lib/repeat.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { analyzeRepeat, detectTinyLines, GUARD_LOG_NAME, repeatGuardStats } from '../lib/repeat.js';
 
 const BASE = {
   echoMin: 2,
@@ -137,7 +141,7 @@ test('两字行口癖：只出现 4 次不误判', () => {
   assert.equal(analyzeRepeat(lines.join('\n'), cfg), null);
 });
 
-test('两字行口癖：bodyGuard 关时正文通道仍命中（2026-11-16 补丁）', () => {
+test('detectTinyLines：bodyGuard 关时单函数仍命中（流式正文通道由 bodyGuard 总开关控制）', () => {
   // 事故现场：session-82bfbd92 第 38 轮每步工具前在正文打一行两字催促词；
   // 旧代码 4c/4d 都包在 if (cfg.bodyGuard) 里，而该开关默认关 → 一条都没拦。
   const cfg = { ...BASE, bodyGuard: false, shortRepeatMin: 99, tinyRepeatMin: 5 };
@@ -148,9 +152,47 @@ test('两字行口癖：bodyGuard 关时正文通道仍命中（2026-11-16 补�
   assert.equal(hit.kind, 'loop');
 });
 
+test('5-7 字短句连续 5 次命中 para；只 3 次不误伤', () => {
+  const line = '这个我看看。';
+  const five = Array.from({ length: 5 }, () => line).join('\n');
+  const hit = analyzeRepeat(five, BASE);
+  assert.ok(hit, '连续 5 次应命中');
+  assert.equal(hit.kind, 'para');
+  const three = Array.from({ length: 3 }, () => line).join('\n');
+  assert.equal(analyzeRepeat(three, BASE), null, '连续 3 次不应误伤');
+});
+
 test('nudge：repeatGuardNudgeRun 调高到 5 时 3 行不命中', () => {
   const a = '（过程纪律提醒）上一步只执行了工具、没有输出正文。';
   const b = '（过程纪律提醒）现在先用 1–3 句正文向用户说明。';
   const c = '（过程纪律提醒）刚做了什么、得出了什么结论、下一步做什么。';
   assert.equal(analyzeRepeat([a, b, c].join('\n'), { ...BASE, nudgeRun: 5 }), null);
+});
+
+// 2026-12-06 T4 补遗：days=0 以前被 index.js 的 || 1 吞成 1 天。
+// repeat.js:952 的既有语义是 days>0 才设时间窗，0 = 不设窗（全量台账），这里把 0 值行为锁住。
+test('repeatGuardStats：days=0 是合法值，按全量台账处理（不再被抬成 1 天）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knight-stats-days0-'));
+  try {
+    const rows = [
+      { at: new Date(Date.now() - 3 * 86400000).toISOString(), sessionId: 's1', kind: 'loop' },
+      { at: new Date(Date.now() - 60_000).toISOString(), sessionId: 's1', kind: 'loop' },
+      { sessionId: 's1', kind: 'loop' }, // 缺 at：按天窗口会排除，全量才纳入
+    ];
+    fs.writeFileSync(path.join(dir, GUARD_LOG_NAME), rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    const all = repeatGuardStats({ cacheDir: dir }, { days: 0 });
+    assert.match(all, /最近 0 天 3 条/, 'days=0 应按全量口径看到 3 条：' + all);
+    // repeat.js 的「无时间戳」提示暂不区分 days=0（文案层，不在本任务 inScope），这里只锁条数。
+    const day = repeatGuardStats({ cacheDir: dir }, { days: 1 });
+    assert.match(day, /最近 1 天 1 条/, '对照：1 天窗口只留最近 1 条：' + day);
+    assert.match(day, /另有 1 条无时间戳记录未计入时间窗/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('index.js 的 days 参数不再用 || 吞 0', () => {
+  const indexSrc = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(indexSrc, /days:\s*Number\(days\)\s*\|\|\s*1/);
+  assert.match(indexSrc, /days:\s*Number\.isFinite\(Number\(days\)\)\s*\?\s*Number\(days\)\s*:\s*1/);
 });

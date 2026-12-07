@@ -27,6 +27,19 @@ test('pickProgressNudge：返回池内文本，且带「不要复述本句」', 
   }
 });
 
+test('pickProgressNudge：首轮能抽到池内全部 10 条，且相邻两次不重复', () => {
+  // 2026-12-06 T3-06：旧实现首轮在 [0, count-2] 取，最后一条永远轮不到。
+  const seen = new Set();
+  let prev = null;
+  for (let i = 0; i < 500; i += 1) {
+    const text = pickProgressNudge();
+    seen.add(text);
+    if (prev !== null) assert.notEqual(text, prev, '相邻两次不应重复');
+    prev = text;
+  }
+  assert.equal(seen.size, 10, `500 次采样应覆盖池内 10 条，实际 ${seen.size}`);
+});
+
 test('lastStepWasSilent：最近一条 assistant 只有工具调用 = 沉默', () => {
   const agent = makeAgent([
     { type: 'user/message' },

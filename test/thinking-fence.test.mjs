@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cutOpenFence, classifyThinking } from '../lib/thinking.js';
+import { classifyThinking, stripCodeForLang } from '../lib/thinking.js';
 
 // 2026-11-28 五路审计 H-1：流式过程中围栏必然未闭合，剥代码的正则匹配不到，
 // 于是代码里每个字母都算 latin，中文散文 + 一段 JS 被误判成英文思考，strict 下真的打断生成。
@@ -10,21 +10,22 @@ const FENCE = BT + BT + BT;
 const prose = '我先看一下这个文件的实现，然后再决定怎么改。'.repeat(20);
 const js = 'const value = compute(input); function helper(a) { return a * 2; }\n'.repeat(20);
 
-test('cutOpenFence：未闭合围栏切到围栏前，闭合围栏原样返回', () => {
+// 2026-12-06 T3-03：cutOpenFence 已删除，未闭合围栏口径由 stripCodeForLang 承担。
+test('stripCodeForLang：未闭合围栏只留围栏前的自然语言', () => {
   const open = prose + FENCE + 'js\n' + js;
-  assert.equal(cutOpenFence(open), prose);
+  assert.equal(stripCodeForLang(open), prose);
+});
+
+test('stripCodeForLang：支持 ~~~ 围栏与非行首开标记', () => {
+  const tilde = prose + '\n  ~~~js\n' + js;
+  assert.equal(stripCodeForLang(tilde).trim(), prose);
+  const inline = prose + FENCE + 'js\n' + js;
+  assert.equal(stripCodeForLang(inline), prose);
+});
+
+test('stripCodeForLang：闭合围栏保留围栏外正文', () => {
   const closed = prose + FENCE + 'js\n' + js + FENCE + '后面的中文';
-  assert.equal(cutOpenFence(closed), closed);
-});
-
-test('cutOpenFence：支持 ~~~ 围栏与行首缩进', () => {
-  const t = prose + '\n  ~~~js\n' + js;
-  assert.equal(cutOpenFence(t), prose);
-});
-
-test('cutOpenFence：围栏不在行首也能切（兜底分支）', () => {
-  const t = prose + FENCE + 'js\n' + js;
-  assert.equal(cutOpenFence(t), prose);
+  assert.equal(stripCodeForLang(closed), prose + '\n后面的中文');
 });
 
 test('中文散文 + 未闭合代码块：不判英文', () => {
